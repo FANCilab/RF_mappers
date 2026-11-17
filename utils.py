@@ -72,7 +72,8 @@ def make_lambda_matrix(dims, smooth_per_dim):
 
 
 def make_stim_toeplitz(frames, times, rf_bins):
-    """Design matrix [time x (delays * pixels)]: each row holds the frames rf_bins before it.
+    """Design matrix [time x (delays * pixels)]: each row holds the frames rf_bins before it
+    (negative rf_bins: the frames after it, an acausal control).
 
     Gaps longer than two frames are filled with blank frames. Returns (toeplitz, times).
     """
@@ -83,11 +84,15 @@ def make_stim_toeplitz(frames, times, rf_bins):
         stim = np.insert(stim, [g + 1] * n_blank, 0, axis=0)
         times = np.insert(times, g + 1, times[g] + np.arange(1, n_blank + 1) * frame_dt)
 
-    # Consecutive delays starting at rf_bins[0]; each block is stim shifted down by its delay.
+    # Consecutive delays starting at rf_bins[0]; each block is stim shifted down by its delay
+    # (shifted up for negative delays, which hold the frames after each row).
     blocks = []
     for lag in range(rf_bins[0], rf_bins[0] + len(rf_bins)):
         shifted = np.zeros_like(stim)
-        shifted[lag:] = stim[: len(stim) - lag]
+        if lag >= 0:
+            shifted[lag:] = stim[: len(stim) - lag]
+        else:
+            shifted[:lag] = stim[-lag:]
         blocks.append(shifted)
     return np.hstack(blocks), times
 
