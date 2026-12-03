@@ -1,0 +1,770 @@
+"""RF-mapping app.
+
+Left side (connected): the raw, processed and ONE root folders; the raw sessions (<raw>/2P/<subject>/<YYYYMMDD>/<n>,
+loaded as the tree is expanded; light green once converted) and, next to them, the RF runs of the
+session selected (the latest selected first; the run selected is highlighted); the session and its number of FOVs,
+and the steps with their settings: convert to ONE (stimulus, exporters detected for the session) and map average RF
+(main settings in the panel, all of them in a popup), or both with Run pipeline. Each run in the list has a
+Settings popup with the run's settings (meta.json): edited, they map the session again (Run again).
+Steps run one job at a time in a separate process (worker.py), which Stop ends.
+Middle and right (viewer.py): the FOVs of the session selected and the RFs of the run selected; Save plots, under the
+ROI plots, writes the selected ROI's figures and the run's overlay figures (PNG and SVG) into a folder chosen in a
+popup.
+
+Run from the repo folder: .venv/Scripts/python.exe UIApp/app.py
+"""
+import ast
+import json
+import logging
+import re
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFormLayout, QGroupBox, QHBoxLayout, QMessageBox,
+                               QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+                               QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
+                               QVBoxLayout, QWidget)
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from mapAverageRF import DEFAULT_SETTINGS  # noqa: E402
+from one.alf.exceptions import ALFWarning  # noqa: E402
+from viewer import Viewer  # noqa: E402  (middle and right)
+
+logging.getLogger("one").setLevel(logging.ERROR)
+warnings.filterwarnings("ignore", category=ALFWarning)
+
+MODALITY = "2P"  # raw and processed sessions are in <root>/2P/<subject>/<YYYYMMDD>/<n>
+DEFAULT_PATHS = {"raw": "//10.233.25.135/FANCiNAS1/Data", "processed": "//10.233.25.135/FANCiNAS1/Processed",
+                 "one_root": str(REPO / "MOsRoot")}
+PATH_LABELS = {"raw": "Raw data root", "processed": "Processed data root", "one_root": "ONE root"}
+WORKER = Path(__file__).parent / "worker.py"
+STEPS = ("convert", "map")  # Run pipeline; plots are saved on demand (Save plots)
+STIMULUS = {"sparse_noise_shape": (7, 27), "stimulus_edges_deg": (-135.0, 135.0, -40.0, 40.0)}  # conversion + mapping
+MAIN_MAP_SETTINGS = ("signal", "rf_time_limits", "n_shifts", "l1_enabled", "running_regressor")
+META_NAME = "_ss_averageRFRun.meta.json"
+ROLE = Qt.UserRole
+CONVERTED_COLOR = QColor("#c8eec8")  # sessions converted into the ONE root, and their date and subject folders
+MAIN_BUTTON = ("QPushButton {background: #1f5fbf; color: white; font-weight: bold; font-size: 11pt; min-height: 40px;"
+               " border-radius: 4px; padding: 0 14px;} QPushButton:hover {background: #2a6fd6;}"
+               " QPushButton:disabled {background: #c9c9c9; color: #7a7a7a;}")  # Run pipeline and Save plots
+
+
+def as_text(value):
+    """A setting as editable text; sequences as comma-separated items."""
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if isinstance(value, (tuple, list)):
+        return ", ".join(as_text(v) for v in value)
+    return repr(value) if isinstance(value, float) else str(value)  # repr: the exact float back
+
+
+def from_text(text):
+    """Text back to a setting: a Python literal ("0.2, 1.0" is a tuple, "None" None, empty None), else the text."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return text
+
+
+def field_value(key, field):
+    """Value of a settings field; right_hemisphere_fovs is a comma-separated list of FOV names."""
+    if isinstance(field, QCheckBox):
+        return field.isChecked()
+    if isinstance(field, QComboBox):
+        return field.currentText()
+    if isinstance(field, QSpinBox):
+        return field.value()
+    if key == "right_hemisphere_fovs":
+        return [fov.strip() for fov in field.text().split(",") if fov.strip()]
+    return from_text(field.text())
+
+
+def settings_field(key, value):
+    """An editable field for one RF-mapper setting."""
+    if key == "signal":
+        field = QComboBox()
+        field.addItems(["traces", "deconvolved"])
+        field.setCurrentText(value)
+    elif isinstance(value, bool):
+        field = QCheckBox(checked=value)
+    else:
+        field = QLineEdit(as_text(value))
+    return field
+
+
+class SettingsDialog(QDialog):
+    """Popup with all RF-mapper settings; fixed ones are shown but cannot be changed. values() reads them back."""
+
+    def __init__(self, parent, title, settings, action, fixed=()):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        content = QWidget()
+        form = QFormLayout(content)
+        self.fields = {}
+        for key, value in settings.items():
+            field = self.fields[key] = settings_field(key, value)
+            field.setEnabled(key not in fixed)
+            form.addRow(key, field)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(content)
+        buttons = QDialogButtonBox()
+        buttons.addButton(action, QDialogButtonBox.AcceptRole)
+        buttons.addButton(QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addWidget(buttons)
+        self.resize(480, 700)
+
+    def values(self):
+        return {key: field_value(key, field) for key, field in self.fields.items()}
+
+
+def iso_date(date):
+    return f"{date[:4]}-{date[4:6]}-{date[6:]}"
+
+
+def subfolders(folder, pattern):
+    """Names of the subfolders whose name matches pattern."""
+    return [p.name for p in Path(folder).iterdir() if p.is_dir() and re.fullmatch(pattern, p.name)]
+
+
+class App(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Average RF mapping")
+        self.session = self.session_item = self.revision_selected = self.job = self.detector = None
+        self.detected = {}  # (paths, session) -> exporters and their settings
+        self.exporter_fields = {}  # exporter -> (checkbox, {setting: field})
+        self.viewer = Viewer()
+        self.viewer.save_button.setStyleSheet(MAIN_BUTTON)
+        self.viewer.save_button.clicked.connect(self.save_plots)
+        self.viewer.selection_changed.connect(self.update_controls)
+
+        splitter = QSplitter(Qt.Horizontal)
+        for panel in (self.left_panel(), self.viewer.middle, self.viewer.right):
+            splitter.addWidget(panel)
+        splitter.setSizes([500, 600, 420])
+        self.setCentralWidget(splitter)
+        self.scan()
+
+    # %% Layout of the left side
+    def left_panel(self):
+        paths = QWidget()
+        form = QFormLayout(paths)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.paths = {}
+        for key, label in PATH_LABELS.items():
+            edit, browse = QLineEdit(DEFAULT_PATHS[key]), QPushButton("…")
+            browse.setFixedWidth(28)
+            browse.clicked.connect(lambda _, edit=edit: self.browse(edit))
+            edit.editingFinished.connect(self.scan)
+            row = QHBoxLayout()
+            row.addWidget(edit)
+            row.addWidget(browse)
+            form.addRow(label, row)
+            self.paths[key] = edit
+        self.scanned = None
+
+        self.tree = QTreeWidget()  # raw sessions; light green once converted into the ONE root
+        self.tree.setHeaderLabels(["Session"])
+        self.tree.itemExpanded.connect(self.on_expand)
+        self.tree.currentItemChanged.connect(self.on_tree)
+        self.run_list = QTreeWidget()  # RF runs (revisions) of the session selected
+        self.run_list.setHeaderLabels(["RF run", "Signal", "Good / sig. / curated", ""])  # 3: Settings
+        self.run_list.setRootIsDecorated(False)
+        self.run_list.setStyleSheet(  # the run shown: clearly highlighted, also when the list is not focused
+            "QTreeWidget::item:selected, QTreeWidget::item:selected:!active "
+            "{background: #1f5fbf; color: white; font-weight: bold;}")
+        self.run_list.currentItemChanged.connect(self.on_run)
+        self.run_list.itemSelectionChanged.connect(self.keep_run_selected)
+        lists = QSplitter(Qt.Horizontal)
+        lists.addWidget(self.tree)
+        lists.addWidget(self.run_list)
+        lists.setSizes([170, 330])
+        top = QWidget()
+        layout = QVBoxLayout(top)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(paths)
+        layout.addWidget(lists, 1)  # the lists take the height left
+
+        self.status = QLabel("Select a session.")
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.bars, self.step_buttons = {}, {}
+
+        convert = QGroupBox("1. Convert to ONE")
+        layout = QVBoxLayout(convert)
+        form = QFormLayout()
+        self.stimulus = {key: QLineEdit(as_text(value)) for key, value in STIMULUS.items()}
+        form.addRow("Sparse-noise shape (rows, cols)", self.stimulus["sparse_noise_shape"])
+        form.addRow("Stimulus edges (deg: L, R, B, T)", self.stimulus["stimulus_edges_deg"])  # also used by mapping
+        layout.addLayout(form)
+        self.exporter_form = QFormLayout()
+        self.force_export = QCheckBox("Export again (deletes the session's RF runs and plots)")
+        self.force_export.toggled.connect(self.on_force_export)
+        layout.addLayout(self.exporter_form)
+        layout.addWidget(self.force_export)
+        layout.addWidget(self.action_row("Convert to ONE", ["convert"]))
+
+        mapper = QGroupBox("2. Map average RF")
+        form = QFormLayout(mapper)
+        self.map_fields = {"signal": QComboBox(), "rf_time_limits": QLineEdit(as_text(DEFAULT_SETTINGS["rf_time_limits"])),
+                           "n_shifts": QSpinBox(), "l1_enabled": QCheckBox(), "running_regressor": QCheckBox()}
+        self.map_fields["signal"].addItems(["traces", "deconvolved"])
+        self.map_fields["signal"].setCurrentText(DEFAULT_SETTINGS["signal"])
+        self.map_fields["n_shifts"].setRange(1, 100000)
+        self.map_fields["n_shifts"].setValue(DEFAULT_SETTINGS["n_shifts"])
+        self.map_fields["l1_enabled"].setChecked(DEFAULT_SETTINGS["l1_enabled"])
+        self.map_fields["running_regressor"].setChecked(DEFAULT_SETTINGS["running_regressor"])
+        for key, label in zip(MAIN_MAP_SETTINGS, ("Signal", "RF delays (s: from, to)", "Shifts (significance test)",
+                                                  "L1 penalty", "Running regressor")):
+            form.addRow(label, self.map_fields[key])
+        hemispheres = QWidget()  # one choice per FOV of the session: right_hemisphere_fovs
+        self.hemisphere_form, self.hemispheres = QFormLayout(hemispheres), {}
+        self.hemisphere_form.setContentsMargins(0, 0, 0, 0)
+        self.fill_hemispheres()
+        form.addRow(hemispheres)
+        self.map_other = {k: tuple(v.tolist()) if isinstance(v, np.ndarray) else v  # set in the popup; arrays as
+                          for k, v in DEFAULT_SETTINGS.items() if k not in MAIN_MAP_SETTINGS}  # tuples, for the JSON job
+        all_settings = QPushButton("All settings…")
+        all_settings.clicked.connect(self.edit_map_settings)
+        form.addRow(all_settings)
+        form.addRow(self.action_row("Map average RF", ["map"]))
+
+        steps = QWidget()
+        layout = QVBoxLayout(steps)
+        for widget in (self.status, convert, mapper):
+            layout.addWidget(widget)
+        layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(steps)
+
+        # Bottom: Run pipeline and Stop, then the log
+        self.pipeline, self.stop = QPushButton("Run pipeline"), QPushButton("Stop")
+        self.pipeline.setStyleSheet(MAIN_BUTTON)
+        self.stop.setMinimumHeight(40)
+        self.pipeline.clicked.connect(self.run_pipeline)
+        self.stop.clicked.connect(lambda: self.job.kill())
+        run_row = QHBoxLayout()
+        run_row.addWidget(self.pipeline, 3)
+        run_row.addWidget(self.stop, 1)
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumBlockCount(5000)
+        self.log.setMaximumHeight(110)
+        self.step_boxes = {"convert": convert, "map": mapper}  # greyed out when they cannot run
+
+        bottom = QWidget()
+        layout = QVBoxLayout(bottom)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll)
+        layout.addLayout(run_row)
+        layout.addWidget(self.log)
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(top)
+        split.addWidget(bottom)
+        split.setSizes([100, 200])  # one third sessions, two thirds status, steps and log
+        self.update_controls()
+        return split
+
+    def action_row(self, text, steps):
+        """A step's button and its progress bar."""
+        button, bar = QPushButton(text), QProgressBar(value=0)
+        button.clicked.connect(lambda: self.run_steps(steps))
+        self.bars[steps[0]], self.step_buttons[steps[0]] = bar, button
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(button, 1)
+        layout.addWidget(bar, 2)
+        return row
+
+    def browse(self, edit):
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder", edit.text())
+        if folder:
+            edit.setText(folder)
+            self.scan()
+
+    # %% Sessions
+    def path_values(self):
+        return {key: edit.text().strip() for key, edit in self.paths.items()}
+
+    def scan(self):
+        """List the subjects of the raw folder; their dates and sessions are listed when expanded."""
+        if self.path_values() == self.scanned:
+            return
+        self.scanned = self.path_values()
+        self.tree.clear()
+        self.select_session(None)
+        self.converted = self.converted_sessions()
+        folder = Path(self.scanned["raw"]) / MODALITY
+        try:
+            subjects = sorted(subfolders(folder, r".+"))
+        except OSError as error:
+            self.status.setText(f"<b>Cannot read {folder}</b>: {error}")
+            return
+        for subject in subjects:
+            self.lazy_item(self.tree, subject, {"kind": "subject", "subject": subject})
+
+    def lazy_item(self, parent, text, data):
+        item = QTreeWidgetItem(parent, [text])
+        item.setData(0, ROLE, data)
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)  # children listed when expanded
+        self.paint(item)
+        return item
+
+    def converted_sessions(self):
+        """(subject, YYYYMMDD, number) of the sessions converted into the ONE root (with at least one FOV)."""
+        root, sessions = Path(self.scanned["one_root"]), set()
+        for fov in root.glob("*/*/*/alf/FOV_??"):
+            subject, date, number = fov.relative_to(root).parts[:3]
+            if number.isdigit():
+                sessions.add((subject, date.replace("-", ""), int(number)))
+        return sessions
+
+    def paint(self, item):
+        """Light green: the session, or a session of the subject or date, is converted."""
+        data = item.data(0, ROLE)
+        key = (data["subject"], data.get("date"), data.get("number"))[:("subject", "date", "session").index(
+            data["kind"]) + 1]
+        converted = any(session[:len(key)] == key for session in self.converted)
+        item.setBackground(0, QBrush(CONVERTED_COLOR) if converted else QBrush())
+
+    def repaint_tree(self):
+        self.converted = self.converted_sessions()
+        iterator = QTreeWidgetItemIterator(self.tree)
+        while iterator.value():
+            self.paint(iterator.value())
+            iterator += 1
+
+    def on_expand(self, item):
+        data = item.data(0, ROLE)
+        if item.childCount() or data["kind"] not in ("subject", "date"):
+            return
+        folder = Path(self.scanned["raw"]) / MODALITY / data["subject"]
+        try:
+            if data["kind"] == "subject":
+                for date in sorted(subfolders(folder, r"\d{8}")):
+                    self.lazy_item(item, iso_date(date), {**data, "kind": "date", "date": date})
+            else:
+                for number in sorted(subfolders(folder / data["date"], r"\d+"), key=int):
+                    session = QTreeWidgetItem(item, [f"{int(number):03d}"])
+                    session.setData(0, ROLE, {**data, "kind": "session", "number": int(number)})
+                    self.paint(session)
+        except OSError as error:
+            self.status.setText(f"<b>Cannot read {folder}</b>: {error}")
+        if not item.childCount():
+            item.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
+
+    def session_path(self, session):
+        """The session folder in the ONE root."""
+        return (Path(self.scanned["one_root"]) / session["subject"] / iso_date(session["date"])
+                / f"{session['number']:03d}")
+
+    def rf_runs(self, session):
+        """RF runs of a session in the ONE root: {revision: [meta.json of each FOV]}."""
+        runs = {}
+        for path in sorted(self.session_path(session).glob(f"alf/FOV_*/average_rf/#*#/{META_NAME}")):
+            runs.setdefault(path.parent.name.strip("#"), []).append(json.loads(path.read_text()))
+        return runs
+
+    def fill_runs(self, select=None):
+        """RF runs of the session selected in the run list; select: revision to select (none: no run selected)."""
+        self.run_list.blockSignals(True)
+        self.run_list.clear()
+        self.revision_selected = None
+        runs = self.rf_runs(self.session) if self.session else {}
+        curated = sum(int((np.load(path) == 1).sum()) for path in
+                      self.session_path(self.session).glob("alf/FOV_??/mpciROIs.mpciROITypes.npy")) if runs else 0
+        for revision, metas in runs.items():
+            signal = metas[0]["settings"]["signal"]
+            good, significant = (sum(meta["counts"][k] for meta in metas) for k in ("good", "significant"))
+            item = QTreeWidgetItem(self.run_list, [f"#{revision}#", signal, f"{good} / {significant} / {curated}"])
+            item.setData(0, ROLE, revision)
+            button = QPushButton("Settings")
+            button.setEnabled(self.job is None)
+            button.clicked.connect(lambda _, revision=revision: self.show_run_settings(revision))
+            self.run_list.setItemWidget(item, 3, button)
+            if revision == select:
+                self.run_list.setCurrentItem(item)
+                self.revision_selected = revision
+        for column in range(3):
+            self.run_list.resizeColumnToContents(column)
+        self.run_list.blockSignals(False)
+
+    def on_tree(self, item):
+        data = item.data(0, ROLE) if item else None
+        self.select_session(item if data and data["kind"] == "session" else None)
+
+    def on_run(self, item):
+        self.revision_selected = item.data(0, ROLE) if item else None
+        self.update_controls()
+        self.update_viewer()
+
+    def keep_run_selected(self):
+        """A run cannot be deselected (e.g. by Ctrl+click): the run shown stays highlighted."""
+        def reselect():  # after Qt has finished the deselection, which would otherwise undo this
+            item = self.run_list.currentItem()
+            if item is not None and not item.isSelected():
+                item.setSelected(True)
+        QTimer.singleShot(0, reselect)
+
+    def update_viewer(self, reload=False):
+        """Middle and right: the session selected and its run selected (else the latest); reload: after a step."""
+        signal = (self.rf_runs(self.session)[self.revision_selected][0]["settings"]["signal"]
+                  if self.revision_selected else None)
+        self.viewer.show(self.scanned["one_root"], self.session_path(self.session) if self.session else None,
+                         self.revision_selected, signal, reload)
+
+    def session_converted(self):
+        """The session selected is converted into the ONE root (has FOVs)."""
+        return self.session is not None and any(self.session_path(self.session).glob("alf/FOV_??"))
+
+    def select_session(self, session_item):
+        """Status and RF runs of the session selected; exporters detected when the session changes, unless it is
+        converted (then only when Export again is ticked)."""
+        changed = session_item is not self.session_item
+        self.session_item = session_item
+        self.session = None if session_item is None else {
+            k: session_item.data(0, ROLE)[k] for k in ("subject", "date", "number")}
+        runs = self.rf_runs(self.session) if self.session else {}
+        self.fill_runs(max(runs) if runs else None)  # the latest run, selected and highlighted
+        self.show_status()
+        self.update_controls()
+        self.update_viewer()
+        if changed:
+            self.hemispheres = {}  # new session: all FOVs left
+            self.fill_hemispheres()
+            self.force_export.setChecked(False)  # never carried over to another session
+            self.detect_if_needed()
+
+    def detect_if_needed(self):
+        """Detect the exporters to convert: always for a session not converted; for a converted one, only to export it
+        again (Export again ticked)."""
+        if self.session is not None and self.session_converted() and not self.force_export.isChecked():
+            if self.detector:
+                self.detector.kill()
+                self.detector = None
+            self.clear_exporters("Converted. Tick “Export again” to detect the exporters and convert again.")
+        else:
+            self.detect()
+
+    def show_status(self):
+        if self.session is None:
+            self.status.setText("Select a session.")
+            return
+        session = self.session
+        fovs = len(list(self.session_path(session).glob("alf/FOV_??")))
+        self.status.setText(f"<b>{session['subject']}/{iso_date(session['date'])}/{session['number']:03d}</b>  "
+                            + (f"{fovs} FOV{'s' * (fovs != 1)}" if fovs else "not converted"))
+
+    # %% Exporters of the selected session
+    def clear_exporters(self, message=""):
+        while self.exporter_form.rowCount():
+            self.exporter_form.removeRow(0)
+        self.exporter_fields = {}
+        if message:
+            label = QLabel(message)
+            label.setWordWrap(True)
+            self.exporter_form.addRow(label)
+        self.update_controls()
+
+    def detect(self):
+        if self.detector:
+            self.detector.kill()
+            self.detector = None
+        if self.session is None:
+            self.clear_exporters("Select a session.")
+            return
+        key = json.dumps([self.scanned, self.session])
+        if key in self.detected:
+            self.show_exporters(self.detected[key])
+            return
+        self.clear_exporters("Detecting exporters…")
+
+        def on_event(event):
+            if event["event"] == "detected":
+                self.detected[key] = event["exporters"]
+                if json.dumps([self.scanned, self.session]) == key:
+                    self.show_exporters(event["exporters"])
+            elif event["event"] == "error" and json.dumps([self.scanned, self.session]) == key:
+                self.clear_exporters(f"Detection failed: {event['message']}")
+
+        self.detector = self.start_worker({"paths": self.scanned, "session": self.session, "steps": ["detect"]},
+                                          on_event)
+
+    def show_exporters(self, exporters):
+        """A checkbox per exporter, its settings under it (hidden when unticked); the stimulus is set above."""
+        self.clear_exporters("" if exporters else "No exporter found data for this session.")
+        form = self.exporter_form
+        for name, settings in exporters.items():
+            box = QCheckBox(name, checked=True)
+            form.addRow(box)
+            fields = {}
+            for key, value in settings.items():
+                if key in STIMULUS or key == "batch_list":
+                    continue
+                if key == "selected_batch":
+                    field = QComboBox()
+                    field.addItems(settings["batch_list"])
+                    field.setCurrentText(value)
+                elif isinstance(value, bool):
+                    field = QCheckBox(checked=value)
+                else:
+                    field = QLineEdit(as_text(value))
+                form.addRow(key, field)
+                box.toggled.connect(lambda on, field=field: form.setRowVisible(field, on))
+                fields[key] = field
+            self.exporter_fields[name] = (box, fields)
+        self.update_controls()
+
+    # %% RF-mapper settings: the fields of the panel and the popups
+    def map_settings(self):
+        """All RF-mapper settings: the fields of the panel, the others as last set in the popup."""
+        return {**{key: field_value(key, field) for key, field in self.map_fields.items()}, **self.map_other,
+                "right_hemisphere_fovs": [fov for fov, box in self.hemispheres.items() if box.isChecked()]}
+
+    def fill_hemispheres(self):
+        """A right-hemisphere checkbox per FOV of the session selected (unticked: left); kept for FOVs listed before."""
+        before = {fov: box.isChecked() for fov, box in self.hemispheres.items()}
+        while self.hemisphere_form.rowCount():
+            self.hemisphere_form.removeRow(0)
+        fovs = sorted(p.name for p in self.session_path(self.session).glob("alf/FOV_??")) if self.session else []
+        self.hemispheres = {}
+        for fov in fovs:
+            box = self.hemispheres[fov] = QCheckBox(f"{fov} in the right hemisphere", checked=before.get(fov, False))
+            self.hemisphere_form.addRow(box)
+        if not fovs:
+            self.hemisphere_form.addRow(QLabel("FOV hemispheres: listed once the session is converted."))
+
+    def edit_map_settings(self):
+        """Popup with all RF-mapper settings; OK sets the panel fields and keeps the others."""
+        settings = self.map_settings()
+        dialog = SettingsDialog(self, "RF-mapper settings", {key: settings[key] for key in DEFAULT_SETTINGS}, "OK")
+        if not dialog.exec():
+            return
+        values = dialog.values()
+        for key, field in self.map_fields.items():
+            if isinstance(field, QComboBox):
+                field.setCurrentText(values[key])
+            elif isinstance(field, QCheckBox):
+                field.setChecked(values[key])
+            elif isinstance(field, QSpinBox):
+                field.setValue(values[key])
+            else:
+                field.setText(as_text(values[key]))
+        for fov, box in self.hemispheres.items():
+            box.setChecked(fov in values["right_hemisphere_fovs"])
+        self.map_other = {key: value for key, value in values.items()
+                          if key not in self.map_fields and key != "right_hemisphere_fovs"}  # those: in the panel
+
+    def show_run_settings(self, revision):
+        """Popup with the settings of a run (its meta.json); Run again maps with the values edited."""
+        settings = dict(self.rf_runs(self.session)[revision][0]["settings"])
+        shape, edges = settings.pop("sparse_noise_shape"), settings.pop("stimulus_edges_deg")
+        stimulus = {"sparse_noise_shape": (shape["rows"], shape["columns"]),
+                    "stimulus_edges_deg": tuple(edges[k] for k in ("left", "right", "bottom", "top"))}
+        dialog = SettingsDialog(self, f"Settings of run #{revision}#", {**stimulus, **settings, "force": False},
+                                "Run again", fixed=tuple(stimulus))  # the stimulus is that of the conversion
+        if dialog.exec():
+            values = dialog.values()
+            self.run_steps(["map"], map_settings={k: v for k, v in values.items() if k not in stimulus},
+                           stimulus={k: values[k] for k in stimulus})
+
+    def save_plots(self):
+        """Save plots (button under the ROI plots): the figures of the ROI selected and the overlay figures of the
+        run selected (PNG and SVG), into <folder chosen>/<subject>_<date>_<number>_<revision>_<FOV>_Roi<roi>/
+        (single_session_plots.plot_roi_with_overlays); the ONE root is not changed."""
+        fov, roi = self.viewer.selected_in_run()
+        folder = QFileDialog.getExistingDirectory(self, "Save the plots of the ROI selected in", str(REPO))
+        if not folder:
+            return
+        session = self.session
+        name = (f"{session['subject']}_{iso_date(session['date'])}_{session['number']:03d}_{self.revision_selected}_"
+                f"{fov.split('/')[-1]}_Roi{roi:04d}")
+        self.run_steps(["plot"], plot={"output_dir": str(Path(folder) / name), "fov": fov, "roi": roi})
+
+    # %% Running steps
+    def job_settings(self, steps):
+        plot_settings = {}
+        if self.revision_selected:  # plots of the run selected
+            signal = self.rf_runs(self.session)[self.revision_selected][0]["settings"]["signal"]
+            plot_settings.update(signal=signal, revision=self.revision_selected)
+        return {
+            "paths": self.scanned, "session": self.session, "steps": steps,
+            "stimulus": {key: field_value(key, field) for key, field in self.stimulus.items()},
+            "convert": {"exporters": {name: {key: field_value(key, field) for key, field in fields.items()}
+                                      for name, (box, fields) in self.exporter_fields.items() if box.isChecked()},
+                        "force_export": self.force_export.isChecked()},
+            "map": self.map_settings(),
+            "plot": plot_settings,
+        }
+
+    def run_steps(self, steps, map_settings=None, stimulus=None, plot=None):
+        """Run steps on the session selected; map_settings and stimulus replace those of the panel (Run again);
+        plot: output_dir, fov and roi of Save plots."""
+        if self.session is None:
+            self.status.setText("<b>Select a session first.</b>")
+            return
+        if "convert" in steps and not self.exporter_fields:
+            self.status.setText("<b>No exporters detected yet for this session.</b>")
+            return
+        path = self.session_path(self.session)
+        if "convert" in steps and self.force_export.isChecked() and path.exists():
+            runs = len(self.rf_runs(self.session))
+            answer = QMessageBox.question(self, "Export again", f"This deletes {path}: the converted data, "
+                                          f"{runs} RF run{'s' * (runs != 1)} and their plots, then converts again. "
+                                          "Continue?")
+            if answer != QMessageBox.Yes:
+                return
+        job = self.job_settings(steps)
+        job["map"], job["stimulus"] = map_settings or job["map"], stimulus or job["stimulus"]
+        job["plot"].update(plot or {})
+        for step in steps:
+            if step in self.bars:  # Save plots has no bar
+                self.bars[step].setRange(0, 1)
+                self.bars[step].setValue(0)
+                self.bars[step].setFormat("waiting")
+        self.log.appendPlainText(f"=== {' + '.join(steps)}: {self.session_path(self.session)}")
+        self.job_item, self.job_steps = self.session_item, steps
+        self.job = self.start_worker(job, self.on_job_event)
+        self.job.finished.connect(self.on_job_finished)
+        self.update_controls()
+
+    def on_force_export(self, on):
+        """Export again on a converted session needs its exporters: detect them now."""
+        if on and self.session is not None and not self.exporter_fields:
+            self.detect()
+        self.update_controls()
+
+    def run_pipeline(self):
+        """Convert and map; a session already converted is only mapped, unless Export again is ticked."""
+        self.run_steps(["map"] if self.session_converted() and not self.force_export.isChecked() else list(STEPS))
+
+    def update_controls(self):
+        """Grey out what cannot run. While a step runs: everything. The converter and the mapper sections together:
+        enabled once the exporters are detected (session not converted) or for a converted session; their buttons:
+        Convert to ONE once the exporters are detected, Map average RF once the session is converted. Run pipeline
+        when it can convert (or only map a converted session); Save plots when a ROI of the run shown is selected."""
+        idle = self.job is None
+        detected = idle and self.session is not None and bool(self.exporter_fields)
+        converted = idle and self.session_converted()
+        sections = detected or converted
+        self.step_boxes["convert"].setEnabled(sections)
+        self.step_boxes["map"].setEnabled(sections)
+        self.step_buttons["convert"].setEnabled(detected)
+        self.step_buttons["map"].setEnabled(converted)
+        saving = not idle and self.job_steps == ["plot"]
+        self.viewer.save_button.setText("Saving plots…" if saving else "Save plots…")
+        self.viewer.save_button.setEnabled(converted and self.revision_selected is not None
+                                           and self.viewer.selected_in_run() is not None)
+        self.pipeline.setEnabled(detected or (converted and not self.force_export.isChecked()))
+        self.stop.setEnabled(not idle)
+        for button in self.run_buttons():
+            button.setEnabled(idle)
+
+    def run_buttons(self):
+        """The Settings buttons of the run list."""
+        return [self.run_list.itemWidget(self.run_list.topLevelItem(i), 3)
+                for i in range(self.run_list.topLevelItemCount())]
+
+    def on_job_event(self, event):
+        if event["event"] == "error":
+            self.log.appendPlainText(f"ERROR: {event['message']}")
+        bar = self.bars.get(event.get("step"))
+        if bar is None:  # Save plots: no bar, its output is in the log
+            return
+        if event["event"] == "start":
+            bar.setRange(0, 0)  # busy
+            bar.setFormat(event["text"])
+        elif event["event"] == "progress":  # total 0: a stage without counts (loading, saving): busy
+            bar.setRange(0, event["total"])
+            bar.setValue(event["done"])
+            bar.setFormat(f"{event['text']}  %v/%m" if event["total"] else event["text"])
+        elif event["event"] == "done":
+            bar.setRange(0, 1)
+            bar.setValue(1)
+            bar.setFormat(f"done: {event['text']}")
+            if event["step"] == "convert":  # green in the tree now, not when the whole job ends
+                self.repaint_tree()
+        elif event["event"] == "error":
+            bar.setRange(0, 1)
+            bar.setValue(0)
+            bar.setFormat("failed")
+
+    def on_job_finished(self, exit_code, exit_status):
+        stopped = exit_status == QProcess.CrashExit
+        self.log.appendPlainText("=== stopped" if stopped else f"=== finished (exit code {exit_code})")
+        for step in self.job_steps:
+            bar = self.bars.get(step)
+            if bar is not None and (bar.maximum() == 0 or bar.value() < bar.maximum()):  # busy or unfinished
+                bar.setRange(0, 1)
+                bar.setValue(0)
+                bar.setFormat("stopped" if stopped else "not run")
+        self.job = None
+        if "convert" in self.job_steps:
+            self.force_export.setChecked(False)  # Export again applies to one conversion
+        self.repaint_tree()  # sessions converted
+        if self.job_item is self.session_item:  # select the new run after mapping, else keep the selection
+            runs = self.rf_runs(self.session)
+            keep = self.revision_selected if self.revision_selected in runs else None
+            self.fill_runs(max(runs) if runs and ("map" in self.job_steps or keep is None) else keep)
+            self.fill_hemispheres()  # FOVs of a session just converted
+            self.show_status()
+        self.update_controls()
+        self.update_viewer(reload=True)  # the ONE root changed: new FOVs, runs or plots
+
+    def start_worker(self, job, on_event):
+        """Run worker.py with job; its lines go to the log, its events ("@@ " lines) to on_event."""
+        process = QProcess(self)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("PYTHONIOENCODING", "utf-8")
+        environment.insert("MPLBACKEND", "Agg")
+        process.setProcessEnvironment(environment)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.setWorkingDirectory(str(REPO))
+        partial = [""]
+
+        def read():
+            lines = (partial[0] + bytes(process.readAllStandardOutput()).decode("utf-8", "replace")).split("\n")
+            partial[0] = lines.pop()
+            for line in lines:
+                line = line.rstrip("\r")
+                if line.startswith("@@ "):
+                    on_event(json.loads(line[3:]))
+                elif line:
+                    self.log.appendPlainText(line)
+
+        process.readyReadStandardOutput.connect(read)
+        process.start(sys.executable, ["-u", str(WORKER)])
+        process.write(json.dumps(job).encode())
+        process.closeWriteChannel()
+        return process
+
+    def closeEvent(self, event):
+        for process in (self.job, self.detector):
+            if process is not None:
+                process.kill()
+                process.waitForFinished(2000)
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = App()
+    window.resize(1600, 950)
+    window.show()
+    sys.exit(app.exec())

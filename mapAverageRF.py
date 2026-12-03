@@ -68,11 +68,12 @@ def map_average_rf(one, session_path, settings):
     together with the ridge penalties) and fits with FISTA (PyProximal) instead of least squares.
 
     Results are saved next to the session data as the ALF object _ss_averageRF in
-    alf/FOV_XX/rf_<traces|deconv>/#<date>[a, b, ...]#/: one row per fitted neuron
+    alf/FOV_XX/average_rf/#<date>[a, b, ...]#/: one row per fitted neuron
     (_ss_averageRF.*.npy), with the run metadata in its own object (_ss_averageRFRun.meta.json).
+    Every run is a new revision, whatever its signal; meta.json settings say which signal it fit.
     A FOV is skipped when a saved revision has the same settings, unless settings["force"].
 
-    Returns {FOV collection: ALFPath of its _ss_averageRFRun.meta.json}, e.g. {"alf/FOV_00": .../alf/FOV_00/rf_traces/
+    Returns {FOV collection: ALFPath of its _ss_averageRFRun.meta.json}, e.g. {"alf/FOV_00": .../alf/FOV_00/average_rf/
     #2026-10-26#/_ss_averageRFRun.meta.json}: the revision written by this run, or for a skipped FOV the existing
     revision with the same settings. one.alf.io.load_object(path.parent, "averageRF") loads that run's results.
     """
@@ -107,7 +108,6 @@ def map_average_rf(one, session_path, settings):
         raise ValueError(f'settings["signal"] must be "traces" or "deconvolved", got {signal!r}')
 
     session_path = ALFPath(session_path)
-    variant = "rf_" + ("traces" if signal == "traces" else "deconv")
     meta_name = to_alf("averageRFRun", "meta", "json", namespace="ss")
 
     # Settings as saved in meta.json (JSON round trip, so they compare equal to a loaded file); force is not saved.
@@ -158,9 +158,9 @@ def map_average_rf(one, session_path, settings):
 
     # %% Steps 2-9 for each FOV
     results = {}  # FOV collection -> ALFPath of the run's meta.json
-    for fov in sorted(one.list_collections(session_path, collection="alf/FOV_??")):  # not the rf_* sub-collections
+    for fov in sorted(one.list_collections(session_path, collection="alf/FOV_??")):  # not the average_rf sub-collections
         # Skip if a saved revision already has these settings.
-        collection = f"{fov}/{variant}"
+        collection = f"{fov}/average_rf"
         revisions = one.list_revisions(session_path, collection=collection)
         same = [r for r in one.list_revisions(session_path, collection=collection, filename=meta_name)
                 if not settings["force"] and one.load_dataset(
@@ -369,7 +369,7 @@ def map_average_rf(one, session_path, settings):
         good_rf = peak_to_noise > min_peak_to_noise
         print(f"{fov}: {good_rf.sum()} good RFs (peak/noise > {min_peak_to_noise})")
 
-        # Save: ALF object _ss_averageRF, one row per fitted neuron, in a new revision of alf/FOV_XX/<variant>/.
+        # Save: ALF object _ss_averageRF, one row per fitted neuron, in a new revision of alf/FOV_XX/average_rf/.
         rf = {
             "mpciROIs": roi_index,  # cross-reference: row of alf/FOV_XX/mpciROIs.*
             "maps": maps,

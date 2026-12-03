@@ -1,9 +1,13 @@
-"""Figure browser for ./MOsPlots, published on the internet through a Cloudflare quick tunnel.
+"""Figure browser for the RF-mapping figures in ./MOsRoot and ./NM036Root, published on the internet through a
+Cloudflare quick tunnel.
 
     python GUI/app.py               # load the figures, serve http://127.0.0.1:8765, open the tunnel
     python GUI/app.py --no-tunnel   # local only
 
-Every MOsPlots figure (PNG and SVG) is read into memory once at start; requests are answered from memory, so
+The figures are those plot_session saved inside each session: alf/FOV_XX/average_rf/figures/#revision#/ and, all FOVs
+pooled, alf/average_rf/figures/#revision#/; of each, the latest revision is shown.
+The "Time courses" figures (RF kernels of the good RFs per session, and all sessions pooled) come from ./MOsTimeCourses.
+Every figure (PNG and SVG) is read into memory once at start; requests are answered from memory, so
 only files loaded at start can be served (restart to pick up new plots). The tunnel is outbound only (no open
 port): cloudflared prints a random https://<name>.trycloudflare.com address, repeated here once it is up.
 Anyone with that address can see the figures until the app stops (Ctrl+C stops server and tunnel).
@@ -21,26 +25,24 @@ from urllib.parse import unquote, urlsplit
 
 GUI = Path(__file__).parent
 PROJECT = GUI.parent
-PLOTS = PROJECT / "MOsPlots"
-ONE_ROOTS = [PROJECT / "MOsRoot", PROJECT / "NM036Root"]  # settings and counts of the plotted runs
+TIME_COURSES = PROJECT / "MOsTimeCourses"  # pooled RF kernels of the good RFs, "Time courses" tab
+ONE_ROOTS = [PROJECT / "MOsRoot", PROJECT / "NM036Root"]  # sessions with their RF results and figures
 CONTENT_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
-SIGNALS = {"rf_traces": "traces", "rf_deconv": "deconvolved"}
+FIGURE_PREFIX = "_ss_averageRFFigure."  # figure files: _ss_averageRFFigure.<name>.png/.svg
 
-files = {}   # path relative to MOsPlots -> bytes
+files = {}   # <ONE root name>/<path in it> -> bytes
 pages = {}   # "/" and "/api/figures" -> (bytes, content type)
 
 
-def run_summary(session, fov_runs):
+def run_summary(session_path, fov_revisions):
     """Preprocessing label and significant / good counts of the plotted run, from its meta.json files."""
     settings, significant, good = None, 0, 0
-    for fov, (variant, revision) in fov_runs.items():
-        for root in ONE_ROOTS:
-            meta_path = root / session / "alf" / fov / variant / f"#{revision}#" / "_ss_averageRFRun.meta.json"
-            if meta_path.exists():
-                meta = json.loads(meta_path.read_text())
-                settings = meta["settings"]
-                significant += meta["counts"]["significant"]
-                good += meta["counts"]["good"]
+    for fov, revision in fov_revisions.items():
+        meta_path = session_path / "alf" / fov / "average_rf" / f"#{revision}#" / "_ss_averageRFRun.meta.json"
+        meta = json.loads(meta_path.read_text())
+        settings = meta["settings"]
+        significant += meta["counts"]["significant"]
+        good += meta["counts"]["good"]
     if settings is None:
         return {}
     if settings["signal"] == "traces":
@@ -52,24 +54,53 @@ def run_summary(session, fov_runs):
 
 def load():
     """Read every figure into memory and build the figure index."""
-    figures, fov_runs = [], {}
-    for path in sorted(PLOTS.rglob("*")):
+    figures, sessions = [], []
+    for root in ONE_ROOTS:
+        for pooled in sorted(root.glob("*/*/*/alf/average_rf/figures")):  # sessions plotted by plot_session
+            session_path = pooled.parents[2]
+            session = session_path.relative_to(root).as_posix()
+            # Latest figure revision of the pooled FOVs ("session") and of each FOV
+            folders = {"session": pooled}
+            folders |= {fov.name: fov / "average_rf" / "figures"
+                        for fov in sorted(session_path.glob("alf/FOV_*")) if (fov / "average_rf" / "figures").is_dir()}
+            fov_revisions = {}
+            for scope, folder in folders.items():
+                revision_folder = max(folder.glob("#*#"))
+                revision = revision_folder.name.strip("#")
+                if scope != "session":
+                    fov_revisions[scope] = revision
+                for path in sorted(revision_folder.glob(f"{FIGURE_PREFIX}*.png")):
+                    png = f"{root.name}/{path.relative_to(root).as_posix()}"
+                    files[png] = path.read_bytes()
+                    svg = path.with_suffix(".svg")
+                    if svg.exists():
+                        files[png[:-4] + ".svg"] = svg.read_bytes()
+                    figures.append({"session": session, "scope": scope, "revision": revision,
+                                    "name": path.name[len(FIGURE_PREFIX):-len(".png")], "png": png,
+                                    "svg": png[:-4] + ".svg" if svg.exists() else None})
+            sessions.append({"session": session, "fovs": sorted(fov_revisions),
+                             **run_summary(session_path, fov_revisions)})
+
+    # Time courses, served as timecourses/<path>: <subject>/<date>/<number>/timeCourses.png is a session figure,
+    # allSessions.png the pooled one
+    time_courses = []
+    for path in sorted(TIME_COURSES.rglob("*")):
         if path.suffix not in CONTENT_TYPES:
             continue
-        relative = path.relative_to(PLOTS)
-        files[relative.as_posix()] = path.read_bytes()
+        relative = path.relative_to(TIME_COURSES)
+        files[f"timecourses/{relative.as_posix()}"] = path.read_bytes()
         if path.suffix != ".png":
             continue
-        subject, date, number, scope, variant, revision, *name = relative.with_suffix("").parts
-        session = f"{subject}/{date}/{number}"
         svg = relative.with_suffix(".svg")
-        figures.append({"session": session, "scope": scope, "signal": SIGNALS.get(variant, variant),
-                        "revision": revision, "name": "/".join(name), "png": relative.as_posix(),
-                        "svg": svg.as_posix() if (PLOTS / svg).exists() else None})
-        if scope != "session":
-            fov_runs.setdefault(session, {})[scope] = (variant, revision)
-    sessions = [{"session": s, "fovs": sorted(runs), **run_summary(s, runs)} for s, runs in sorted(fov_runs.items())]
-    pages["/api/figures"] = (json.dumps({"sessions": sessions, "figures": figures}).encode(), "application/json")
+        figure = {"name": relative.stem, "png": f"timecourses/{relative.as_posix()}",
+                  "svg": f"timecourses/{svg.as_posix()}" if (TIME_COURSES / svg).exists() else None,
+                  "note": "rf_time_limits (-0.5, 1.5) s, 500 shifts"}
+        if len(relative.parts) == 4:
+            figures.append({"session": "/".join(relative.parts[:3]), "scope": "session", **figure})
+        else:
+            time_courses.append(figure)
+    pages["/api/figures"] = (json.dumps({"sessions": sessions, "figures": figures, "timeCourses": time_courses}).encode(),
+                             "application/json")
     pages["/"] = ((GUI / "index.html").read_bytes(), "text/html; charset=utf-8")
 
 
@@ -127,7 +158,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     load()
-    print(f"Loaded {len(files)} files ({sum(map(len, files.values())) / 1e6:.0f} MB) from {PLOTS}", flush=True)
+    print(f"Loaded {len(files)} files ({sum(map(len, files.values())) / 1e6:.0f} MB) from "
+          f"{', '.join(root.name for root in ONE_ROOTS)} and {TIME_COURSES.name}", flush=True)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"Local address: http://127.0.0.1:{args.port}", flush=True)
     tunnel = None if args.no_tunnel else start_tunnel(args.port)

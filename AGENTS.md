@@ -61,7 +61,7 @@ If Windows blocks `Activate.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser Re
 From inside this repo (the project's modules `utils`, `mapAverageRF`, `single_session_plots` and `grouped_session_plots` are imported from the current folder, not installed):
 
 ```
-python main.py                 # convert NM023/20260428/1 into ./ExampleRoot, map its RFs, plot into ./ExamplePlots
+python main.py                 # convert NM023/20260428/1 into ./ExampleRoot, map and plot its RFs there; group plots into ./ExamplePlots
 ```
 
 or open `RF_mapping_tutorial.ipynb` with the rfmap kernel (writes to ./ExampleRoot and ./ExamplePlots).
@@ -69,3 +69,29 @@ or open `RF_mapping_tutorial.ipynb` with the rfmap kernel (writes to ./ExampleRo
 - Conversion reads raw and Suite2p data from the lab NAS (`//10.233.25.135/FANCiNAS1/Data` and `/Processed`), so the machine must be on the lab network with that share accessible. Without it, copy an already converted ONE root (e.g. `ExampleRoot/`) and skip the conversion cells/lines; mapping and plotting only need the ONE root.
 - The notebook hard-codes the RF revisions `2026-10-27` and `2026-10-27a` (the dates it was first run). A fresh run writes revisions named after the run date, so update those strings.
 - Use `n_shifts=5` for test runs; 500 for results.
+
+### Desktop app (UIApp/)
+
+`UIApp/app.py` is a desktop app for the same steps: pick a raw session, convert it to ONE, map its RFs, browse the runs (FOV images and ROI masks, RF, stRF, coverage, RF centres, predicted trace of the selected ROI) and save the plots of a ROI. It needs everything above plus:
+
+| Package | Tested | Used by |
+|---|---|---|
+| PySide6-Essentials | 6.12.1 | the app's windows (Qt) |
+| pyqtgraph | 0.14.0 | the app's images and plots |
+
+Install them into the same venv (activated, from inside this repo). `sparse` must stay at 0.18.0: 0.19 cannot read the ROI masks (`mpciROIs.masks.sparse_npz`).
+
+```
+python -m pip install PySide6-Essentials pyqtgraph "sparse==0.18.0"
+python -c "import PySide6, pyqtgraph; print('UI imports ok')"
+```
+
+Run it with the venv activated (from any folder; the app finds the project's modules itself):
+
+```
+python UIApp/app.py
+```
+
+- The paths at the top left default to the lab NAS (raw and processed) and `./MOsRoot` (ONE root); change them there. The session tree lists the raw sessions (`<raw>/2P/<subject>/<YYYYMMDD>/<n>`); green ones are already converted into the ONE root.
+- Conversion and mapping run in a separate process (`UIApp/worker.py`, started with the same Python), so the app stays responsive and Stop ends them; their output goes to the log at the bottom left.
+- Save plots writes the selected ROI's figures and the overlay figures (PNG and SVG) into a folder you choose, not into the ONE root.

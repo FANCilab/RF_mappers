@@ -10,7 +10,7 @@ from single_session_plots import plot_session
 from grouped_session_plots import plot_group
 
 ONE_ROOT = Path(__file__).parent / "ExampleRoot"
-PLOT_ROOT = Path(__file__).parent / "ExamplePlots"  # keep it outside of ONE_ROOT
+PLOT_ROOT = Path(__file__).parent / "ExamplePlots"  # group plots; keep it outside of ONE_ROOT
 
 # Settings in step order. sparse_noise_shape and stimulus_edges_deg have no default; the others repeat
 # mapAverageRF.DEFAULT_SETTINGS for readability. encoder_counts_per_revolution is used only with running_regressor.
@@ -55,19 +55,20 @@ session.exporters.SparseNoiseExporter.sparse_noise_shape = SETTINGS["sparse_nois
 session.exporters.SparseNoiseExporter.stimulus_edges_deg = SETTINGS["stimulus_edges_deg"]
 session.export()  # also re-indexes ONE_ROOT (converted data and earlier RF results)
 
-# RF mapping: results are written into the session, alf/FOV_XX/rf_<traces|deconv>/#<date>#/_ss_averageRF.*
+# RF mapping: results are written into the session, alf/FOV_XX/average_rf/#<date>#/_ss_averageRF.*
 one = One(ONE_ROOT, mode="local")
 map_average_rf(one, session.session_path, SETTINGS)
 
-# Plots of this run: each FOV and the pooled session, in PLOT_ROOT/<subject>/<date>/<number>/
-plot_session(one, session.session_path, {"signal": SETTINGS["signal"], "output_dir": PLOT_ROOT})
+# Plots of this run: each FOV and the pooled session, written into the session, alf/FOV_XX/average_rf/figures/#<date>#/
+# and alf/average_rf/figures/#<date>#/
+plot_session(one, session.session_path, {"signal": SETTINGS["signal"]})
 
-# Group plots, in PLOT_ROOT/<group_name>/: FOV runs of any sessions, subject/date/number/alf/FOV_XX/<rf_traces|rf_deconv>[/#revision#]
+# Group plots, in PLOT_ROOT/<group_name>/: FOV runs of any sessions, subject/date/number/alf/FOV_XX/average_rf[/#revision#]
 plot_group(one, {
     "group_name": "exampleGroup",
     "fov_runs": [
-        "NM023/2026-04-28/001/alf/FOV_00/rf_traces",  # no revision = latest
-        "NM023/2026-04-28/001/alf/FOV_01/rf_traces",
+        "NM023/2026-04-28/001/alf/FOV_00/average_rf",  # no revision = latest
+        "NM023/2026-04-28/001/alf/FOV_01/average_rf",
     ],
     "output_dir": PLOT_ROOT,
 })

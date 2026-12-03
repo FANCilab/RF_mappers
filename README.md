@@ -46,18 +46,18 @@ For every FOV of the session it:
 
 All settings and their defaults are listed in `DEFAULT_SETTINGS` at the top of the file; any you pass override them.
 
-**Output.** Results are saved inside the session, one revision per run:
+**Output.** Results are saved inside the session, one revision per run, whatever its signal:
 
 ```
-alf/FOV_00/rf_deconv/#2026-10-27#/        rf_traces/ when signal = "traces"; #2026-10-27a#, b, ... for later runs that day
+alf/FOV_00/average_rf/#2026-10-27#/       #2026-10-27a#, b, ... for later runs that day
 ├── _ss_averageRF.*.npy                   one row per fitted neuron: maps, pValues, explainedVariance, gaussPars, goodRF, ...
-└── _ss_averageRFRun.meta.json            settings, inputs and counts of the run
+└── _ss_averageRFRun.meta.json            settings (including the signal), inputs and counts of the run
 ```
 
 If a saved revision already has the same settings, that FOV is skipped and the saved run is reused; add `"force": True` to refit. The function returns `{FOV collection: path to that run's meta.json}`. Load results with ONE (latest revision by default):
 
 ```python
-rf = one.load_object(session_path, "averageRF", collection="alf/FOV_00/rf_deconv")
+rf = one.load_object(session_path, "averageRF", collection="alf/FOV_00/average_rf")
 rf.goodRF, rf.gaussPars, rf.maps
 ```
 
@@ -72,7 +72,7 @@ A walk-through from raw data to plots, on session NM023/2026-04-28/001:
 1. **Converting a session (OneConverter).** Create an `OneSessionConverter` (modality, subject, date, session number, raw / Suite2p / output folders), look at the detected exporters (2P imaging, sparse noise, wheel) and their settings, export, and see where the files go. `explain_dataset` prints what a file contains.
 2. **Finding and loading data (ONE).** How ALF file names work (session, collection, object, attribute, namespace, revision); the shared session clock for imaging, wheel and stimulus; listing collections, datasets and revisions; loading a dataset, an object and a whole collection, with example F traces and the mean image.
 3. **Mapping receptive fields.** The settings that matter (required, important, optional); two runs on deconvolved activity, without and then with the running regressor; where the results are saved and how to load a given revision; comparing significant RFs between the two runs.
-4. **Plotting.** `plot_session` ([single_session_plots.py](single_session_plots.py)) plots one run per FOV and pooled per session: Gaussian coverage, RF size, explained variance, ROI overlays (coloured by RF centre, and by RF azimuth and elevation separately), RF maps, predicted vs. actual traces, time courses. `plot_group` ([grouped_session_plots.py](grouped_session_plots.py)) pools FOVs across sessions: RF centres, coverage, explained variance and size. 
+4. **Plotting.** `plot_session` ([single_session_plots.py](single_session_plots.py)) plots one run per FOV and pooled per session: Gaussian coverage, RF size, explained variance, ROI overlays (coloured by RF centre, and by RF azimuth and elevation separately), RF maps, predicted vs. actual traces, time courses. The figures are saved inside the session as ALF datasets (`_ss_averageRFFigure.<figure>.png` and `.svg`), in `alf/FOV_XX/average_rf/figures/#<revision of the run>#/` and, pooled, `alf/average_rf/figures/#<revision>#/`. `plot_group` ([grouped_session_plots.py](grouped_session_plots.py)) pools FOVs across sessions: RF centres, coverage, explained variance and size. 
 5. **Recap on a second session.** NM034/2026-05-06/001 from conversion to group plots in one cell, using traces instead of deconvolved activity.
 
 Notes:

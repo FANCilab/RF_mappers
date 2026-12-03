@@ -2,7 +2,8 @@
 
 plot_group: RF centres, Gaussian RF density, explained variance and RF size of the RF-mapping runs of a group, saved
 as PNG and SVG in <output_dir>/<group_name>/, with group_runs.txt listing the runs plotted. Each run is one FOV's
-results (traces or deconvolved, any revision), loaded and mirrored as in single_session_plots.plot_session.
+results (alf/FOV_XX/average_rf, any revision, traces or deconvolved), loaded and mirrored as in
+single_session_plots.plot_session.
 """
 import shutil
 from pathlib import Path
@@ -13,16 +14,16 @@ from matplotlib.lines import Line2D
 from one.alf.path import ALFPath
 from pycolormap_2d import ColorMap2DBremm
 
-from single_session_plots import AZIMUTH_LABEL, META_NAME, VARIANTS, azimuth_window, load_run, model_traces, save
+from single_session_plots import AZIMUTH_LABEL, META_NAME, RF_COLLECTION, azimuth_window, load_run, model_traces
 from utils import explained_variance
 
 DEFAULT_GROUP_SETTINGS = {
     "group_name": None,            # name of the group, e.g. "groupA"; plots go to <output_dir>/<group_name>/
     "fov_runs": [],                # RF-mapping runs of single FOVs, as paths under the ONE root:
-                                   #   subject/date/number/alf/FOV_XX/<rf_traces|rf_deconv>[/#revision#]
+                                   #   subject/date/number/alf/FOV_XX/average_rf[/#revision#]
                                    #   without a revision, the latest one; e.g.
-                                   #   ["NM023/2026-02-09/002/alf/FOV_00/rf_deconv",
-                                   #    "NM023/2026-02-09/002/alf/FOV_01/rf_deconv/#2026-10-26#"]
+                                   #   ["NM023/2026-02-09/002/alf/FOV_00/average_rf",
+                                   #    "NM023/2026-02-09/002/alf/FOV_01/average_rf/#2026-10-26#"]
     "output_dir": None,            # folder holding the group folders (required)
     "azimuth_range_contra_deg": None,  # (ipsilateral, contralateral) azimuth shown, in degrees towards each FOV's
                                        # contralateral side (0 = midline), e.g. (-10, 90); None = whole screen, or
@@ -41,9 +42,9 @@ def plot_group(one, settings):
     """Plot the RF-mapping runs of a group, all runs pooled; per-session plots combine the FOVs of each session.
 
     settings override DEFAULT_GROUP_SETTINGS; group_name, fov_runs and output_dir are required. Each path gives the
-    session, FOV, signal and revision, so traces and deconvolved runs and different revisions can be pooled. A named
-    revision must exist (no fallback to an earlier one). FOVs mapped as right hemisphere (meta.json) are mirrored, so
-    azimuth > 0 is contralateral in every plot. Thresholds are those of each run (meta.json).
+    session, FOV and revision; the signal of each run is in its meta.json, so traces and deconvolved runs can be
+    pooled. A named revision must exist (no fallback to an earlier one). FOVs mapped as right hemisphere (meta.json)
+    are mirrored, so azimuth > 0 is contralateral in every plot. Thresholds are those of each run (meta.json).
 
     Returns the plot folder.
     """
@@ -52,23 +53,22 @@ def plot_group(one, settings):
         if not settings[key]:
             raise ValueError(f"settings[{key!r}] is required")
 
-    signals = {variant: signal for signal, variant in VARIANTS.items()}  # "rf_deconv" -> "deconvolved"
     sessions = {}  # session label -> {"session_path", "runs"}, in the order of settings["fov_runs"]
     for path in settings["fov_runs"]:
         parts = path.strip("/").split("/")
         revision = parts.pop()[1:-1] if parts[-1].startswith("#") else None
-        if len(parts) != 6 or parts[3] != "alf" or parts[5] not in signals:
-            raise ValueError(f"{path}: expected subject/date/number/alf/FOV_XX/<rf_traces|rf_deconv>[/#revision#]")
-        subject, date, number, _, fov_name, variant = parts
+        if len(parts) != 6 or parts[3] != "alf" or parts[5] != RF_COLLECTION:
+            raise ValueError(f"{path}: expected subject/date/number/alf/FOV_XX/{RF_COLLECTION}[/#revision#]")
+        subject, date, number, _, fov_name, _ = parts
         session_path = ALFPath(one.cache_dir) / subject / date / f"{int(number):03d}"
         fov = f"alf/{fov_name}"
-        revisions = sorted(one.list_revisions(session_path, collection=f"{fov}/{variant}", filename=META_NAME))
+        revisions = sorted(one.list_revisions(session_path, collection=f"{fov}/{RF_COLLECTION}", filename=META_NAME))
         if revision is None and revisions:
             revision = revisions[-1]
         if revision not in revisions:
             raise FileNotFoundError(f"{path}: no such RF-mapping run; revisions found: {revisions}")
         session = sessions.setdefault(session_path.session_path_short(), {"session_path": session_path, "runs": []})
-        session["runs"].append(load_run(one, session_path, fov, signals[variant], revision))
+        session["runs"].append(load_run(one, session_path, fov, revision))
     sessions = [{"label": label, **session} for label, session in sessions.items()]
 
     folder = Path(settings["output_dir"]) / settings["group_name"]
@@ -115,6 +115,12 @@ def plot_group(one, settings):
         plot_rf_size_sessions(folder, title, thresholds,
                               [np.vstack([r["gauss"][r["good"]] for r in s["runs"]]) for s in sessions])
     return folder
+
+
+def save(fig, folder, name):
+    """Save fig as folder/name.png and folder/name.svg."""
+    for extension in ("png", "svg"):
+        fig.savefig(folder / f"{name}.{extension}", dpi=200)
 
 
 def plot_rf_centres(folder, title, thresholds, gauss, significant, good, edges, azimuth_limits, good_only=False):

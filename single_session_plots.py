@@ -1,9 +1,9 @@
 """Plots of the average receptive-field mapping of one session (ALF object _ss_averageRF, written by map_average_rf).
 
-plot_session: plots of one RF-mapping run, each FOV on its own and all FOVs pooled, saved as PNG and SVG in
-<plot root>/FOV_XX/<rf_traces|rf_deconv>/<revision>/ and
-<plot root>/session/<rf_traces|rf_deconv>/<newest revision among the FOVs>/.
-The plot root is <output_dir>/<subject>/<date>/<number> (settings["output_dir"], required).
+plot_session: plots of one RF-mapping run, each FOV on its own and all FOVs pooled, saved inside the session as the
+ALF datasets _ss_averageRFFigure.<figure>.png and .svg, in
+alf/FOV_XX/average_rf/figures/#<revision of the FOV's run>#/ and
+alf/average_rf/figures/#<newest revision among the FOVs>#/ (all FOVs pooled).
 """
 import shutil
 from math import ceil, floor
@@ -16,8 +16,10 @@ from matplotlib import colormaps, rcParams
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
 from matplotlib.figure import Figure
+from one.alf.cache import make_parquet_db
 from one.alf.io import load_object
 from one.alf.path import ALFPath
+from one.alf.spec import to_alf
 from pycolormap_2d import ColorMap2DBremm
 
 from utils import estimate_neuropil_lfr, explained_variance, gaussian_smooth, interp_columns, make_stim_toeplitz
@@ -27,7 +29,6 @@ rcParams["svg.fonttype"] = "none"  # SVG text stays editable text
 DEFAULT_PLOT_SETTINGS = {
     "signal": "latest",            # "traces", "deconvolved", or "latest" (signal of the session's most recent run)
     "revision": "latest",          # "latest", or a revision folder name such as "2026-10-26" or "2026-10-26a"
-    "output_dir": None,            # plots go to <output_dir>/<subject>/<date>/<number>/ (required)
     "azimuth_range_contra_deg": None,  # (ipsilateral, contralateral) azimuth shown, in degrees towards the FOV's
                                        # contralateral side (0 = midline), e.g. (-10, 90); None = whole screen, or
                                        # no limit on that side. Zooms coverage and RF maps; the RF ROI overlay
@@ -43,68 +44,71 @@ DEFAULT_PLOT_SETTINGS = {
     "rf_maps": True,               # one RF map per neuron
     "n_rf_maps_good": 10,          # good RFs with the highest peak/noise; None = all
     "n_rf_maps_significant": 10,   # significant but not good RFs with the highest peak/noise; None = all
+    "strf": True,                  # spatio-temporal RF (one trace per stimulus square) of the same neurons as rf_maps
     "predicted_vs_actual": True,   # traces vs. model prediction: 5 best good RFs and the neuron with median EV
     "peak_time_courses": True,     # RF time course at the Gaussian centre of the 5 best good RFs
+    "output_dir": None,            # None: figures inside the session (ALF datasets); a folder: <output_dir>/FOV_XX/
+                                   # and <output_dir>/session/ instead (same file names), the ONE root untouched
 }
 
+# ONE loads use check_hash=False: the ONE root's index has no file hashes (stored as empty strings), and ONE would
+# otherwise compute the MD5 of every file it loads to compare it with that empty hash.
 META_NAME = "_ss_averageRFRun.meta.json"
-VARIANTS = {"traces": "rf_traces", "deconvolved": "rf_deconv"}
+RF_COLLECTION = "average_rf"  # results of a FOV: alf/FOV_XX/average_rf/#revision#/
+FIGURES = "average_rf/figures"  # figures: alf/FOV_XX/average_rf/figures/ and alf/average_rf/figures/ (pooled)
+SIGNALS = ("traces", "deconvolved")
 SUBFIELD_NAMES = ("ON", "OFF", "ON+OFF")
 # Per-neuron RF maps: negative light gray, zero white, positive green to dark green
 RF_MAP_COLORS = LinearSegmentedColormap.from_list(
     "rf_map", [(0, "#b8b8b8"), (0.5, "#ffffff"), (0.83, "#00ff00"), (1, "#126d36")])
 AZIMUTH_LABEL = "Azimuth (deg, contralateral > 0)"
+STRF_ELLIPSE_FRACTION = 0.40  # stRF: the dotted ellipse holds this fraction of the fitted Gaussian (about 1 sigma)
 POSITION_COLORS = colormaps["jet"]  # RF azimuth / elevation overlays
 
 
 def load_runs(one, session_path, signal="latest", revision="latest"):
     """Load the RF-mapping run of each FOV of the session, chosen by signal and revision.
 
-    signal: "traces" or "deconvolved" takes rf_traces or rf_deconv; "latest" takes the signal of the most
-        recently created run in the session, so that every FOV has the same signal.
-    revision: "latest" takes the last revision of each FOV; a revision folder name takes, in each FOV, the
-        last revision up to that name (ONE's rule). FOVs without one are skipped.
+    Runs are the revisions of alf/FOV_XX/average_rf; the signal of each run is in its meta.json settings.
+    signal: "traces" or "deconvolved" takes, in each FOV, the last revision fit to that signal; "latest" takes the
+        signal of the most recently created run in the session, so that every FOV has the same signal.
+    revision: "latest" considers every revision; a revision folder name only those up to that name (ONE's rule).
+        FOVs without a matching run are skipped.
     Only the files of the chosen revision are loaded (ONE would fill in files missing from it, such as
     runningKernels, from older revisions). FOVs mapped as right hemisphere (meta.json stimulusCrop) are mirrored,
     so azimuth > 0 is contralateral.
 
     Returns (signal, runs): runs has one dict per FOV (see load_run).
     """
-    fovs = sorted(one.list_collections(session_path, collection="alf/FOV_??"))
-
-    def chosen_revision(collection):
-        revisions = sorted(one.list_revisions(session_path, collection=collection, filename=META_NAME))
-        if revision != "latest":
-            revisions = [r for r in revisions if r <= revision]
-        return revisions[-1] if revisions else None
-
-    if signal == "latest":
-        created = {}  # signal -> creation time of its newest chosen run
-        for candidate, variant in VARIANTS.items():
-            for fov in fovs:
-                fov_revision = chosen_revision(f"{fov}/{variant}")
-                if fov_revision:
-                    meta = one.load_dataset(session_path, META_NAME, collection=f"{fov}/{variant}",
-                                            revision=fov_revision)
-                    created[candidate] = max(created.get(candidate, ""), meta["created"])
-        if not created:
-            raise FileNotFoundError(f"No RF-mapping results in {session_path}")
-        signal = max(created, key=created.get)
-    if signal not in VARIANTS:
+    if signal not in ("latest", *SIGNALS):
         raise ValueError(f'signal must be "traces", "deconvolved" or "latest", got {signal!r}')
 
+    # meta.json of every run up to the chosen revision: {FOV collection: {revision: meta}}, revisions in order
+    metas = {}
+    for fov in sorted(one.list_collections(session_path, collection="alf/FOV_??")):
+        collection = f"{fov}/{RF_COLLECTION}"
+        revisions = sorted(one.list_revisions(session_path, collection=collection, filename=META_NAME))
+        metas[fov] = {r: one.load_dataset(session_path, META_NAME, collection=collection, revision=r, check_hash=False)
+                      for r in revisions if revision == "latest" or r <= revision}
+
+    if signal == "latest":
+        all_runs = [meta for fov_metas in metas.values() for meta in fov_metas.values()]
+        if not all_runs:
+            raise FileNotFoundError(f"No RF-mapping results in {session_path}")
+        signal = max(all_runs, key=lambda meta: meta["created"])["settings"]["signal"]
+
     runs = []
-    for fov in fovs:
-        fov_revision = chosen_revision(f"{fov}/{VARIANTS[signal]}")
-        if fov_revision is None:
+    for fov, fov_metas in metas.items():
+        matching = [r for r, meta in fov_metas.items() if meta["settings"]["signal"] == signal]
+        if not matching:
             print(f"{fov}: no {signal} results up to revision {revision}; skipped")
             continue
-        runs.append(load_run(one, session_path, fov, signal, fov_revision))
+        runs.append(load_run(one, session_path, fov, matching[-1]))
     return signal, runs
 
 
-def load_run(one, session_path, fov, signal, revision):
-    """Load one RF-mapping run: the _ss_averageRF object of fov ("alf/FOV_00") / rf_<signal> / #revision#.
+def load_run(one, session_path, fov, revision):
+    """Load one RF-mapping run: the _ss_averageRF object of fov ("alf/FOV_00") / average_rf / #revision#.
 
     Only the files of that revision are loaded (ONE would fill in files missing from it, such as runningKernels,
     from older revisions). A FOV mapped as right hemisphere (meta.json stimulusCrop) is mirrored, so azimuth > 0 is
@@ -114,10 +118,11 @@ def load_run(one, session_path, fov, signal, revision):
     the run), maps, gauss and edges (mirrored for the right hemisphere; edges are left, right, bottom, top),
     significant, good, thresholds (text for titles).
     """
-    files = one.load_object(session_path, "averageRF", collection=f"{fov}/{VARIANTS[signal]}", revision=revision,
-                            download_only=True)
+    collection = f"{fov}/{RF_COLLECTION}"
+    files = one.load_object(session_path, "averageRF", collection=collection, revision=revision, download_only=True,
+                            check_hash=False)
     rf = load_object([f for f in files if f.revision == revision])
-    meta = one.load_dataset(session_path, META_NAME, collection=f"{fov}/{VARIANTS[signal]}", revision=revision)
+    meta = one.load_dataset(session_path, META_NAME, collection=collection, revision=revision, check_hash=False)
     run = meta["settings"]
 
     # Right hemisphere: mirror azimuth (maps columns, edges, Gaussian centre and rotation).
@@ -132,7 +137,7 @@ def load_run(one, session_path, fov, signal, revision):
         gauss[:, 5] *= -1
 
     return {
-        "fov": fov, "name": fov.split("/")[-1], "signal": signal, "revision": revision, "rf": rf, "meta": meta,
+        "fov": fov, "name": fov.split("/")[-1], "signal": run["signal"], "revision": revision, "rf": rf, "meta": meta,
         "settings": run, "maps": maps, "gauss": gauss, "edges": edges,
         "significant": (rf["pValues"] < run["max_p_val"]) & (rf["explainedVariance"] > run["min_ev"]),
         "good": rf["goodRF"],
@@ -156,15 +161,21 @@ def azimuth_window(edges, azimuth_range_contra):
     return left, right
 
 
-def plot_root(session_path, output_dir):
-    """Plot folder of a session: <output_dir>/<subject>/<date>/<number>."""
-    return Path(output_dir) / session_path.session_path_short()
+def figure_folder(collection, revision):
+    """Empty figure folder <collection>/#revision#/; old figures there (e.g. RF maps of neurons no longer selected)
+    are deleted."""
+    folder = collection / f"#{revision}#"
+    if folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    return folder
 
 
 def load_fov_image(one, session_path, fov):
     """Mean image of a FOV scaled to 0-1 (20th to 99.8th percentile), and its mpciROIs masks and types."""
-    image = one.load_dataset(session_path, "mpciMeanImage.images.npy", collection=fov)[:, :, 0, 0]
-    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute=["masks", "mpciROITypes"])
+    image = one.load_dataset(session_path, "mpciMeanImage.images.npy", collection=fov, check_hash=False)[:, :, 0, 0]
+    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute=["masks", "mpciROITypes"],
+                           check_hash=False)
     low, high = np.percentile(image, [20, 99.8])
     return np.clip((image - low) / (high - low), 0, 1), rois
 
@@ -172,21 +183,33 @@ def load_fov_image(one, session_path, fov):
 def plot_session(one, session_path, settings):
     """Plot one RF-mapping run of the session at session_path: each FOV on its own, then all FOVs pooled.
 
-    settings override DEFAULT_PLOT_SETTINGS; output_dir is required. signal and revision choose the run (see
-    load_runs). A plot made both
+    settings override DEFAULT_PLOT_SETTINGS. signal and revision choose the run (see load_runs). A plot made both
     per FOV and for the session has one flag for both. Thresholds (max_p_val, min_ev, min_peak_to_noise) are those
     of the run (meta.json). FOVs mapped as right hemisphere (meta.json) are mirrored, so azimuth > 0 is
     contralateral in every plot.
 
-    Returns {FOV collection or "session": plot folder}.
+    Figures are saved inside the session (see the module docstring), with the revision of the run they show; plotting
+    the same run again replaces them. The ONE root is re-indexed afterwards, so the figures are ONE datasets.
+    With settings["output_dir"], they are saved in <output_dir>/FOV_XX/ and <output_dir>/session/ instead (emptied
+    first), and the ONE root is not changed.
+
+    Returns {FOV collection or "session": figure folder}.
     """
     settings = {**DEFAULT_PLOT_SETTINGS, **settings}
-    if not settings["output_dir"]:
-        raise ValueError('settings["output_dir"] is required')
     session_path = ALFPath(session_path)
     signal, runs = load_runs(one, session_path, settings["signal"], settings["revision"])
     if not runs:
         raise FileNotFoundError(f"No {signal} results in {session_path} up to revision {settings['revision']}")
+
+    def folder_for(collection, name, revision):
+        """Empty figure folder: inside the session (collection/#revision#), or output_dir/name."""
+        if settings["output_dir"] is None:
+            return figure_folder(collection, revision)
+        folder = Path(settings["output_dir"]) / name
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        return folder
 
     # %% Each FOV
     plot_folders = {}
@@ -199,14 +222,10 @@ def plot_session(one, session_path, settings):
         good_ranked = [n for n in by_peak_to_noise if good[n]]
         significant_ranked = [n for n in by_peak_to_noise if significant[n] and not good[n]]
 
-        folder = plot_root(session_path, settings["output_dir"]) / r["name"] / VARIANTS[signal] / revision
-        if folder.exists():
-            shutil.rmtree(folder)  # old plots of this run, e.g. RF maps of neurons no longer selected
-        folder.mkdir(parents=True)
-        title = (f"{session_path.session_path_short()} {r['name']} {signal} #{revision}# "
-                 f"({meta['stimulusCrop']['hemisphere']} hemisphere)")
-        print(f"{fov}: plotting {fov}/{VARIANTS[signal]}/#{revision}# "
-              f"({significant.sum()} significant, {good.sum()} good RFs)")
+        folder = folder_for(session_path / fov / FIGURES, r["name"], revision)
+        title = run_title(session_path, r)
+        print(f"{fov}: plotting {fov}/{RF_COLLECTION}/#{revision}# "
+              f"({significant.sum()} significant, {good.sum()} good RFs) -> {folder}")
 
         if settings["gaussian_coverage"]:
             plot_gaussian_coverage(folder, title, thresholds, gauss, significant, good, edges, azimuth_limits)
@@ -214,11 +233,14 @@ def plot_session(one, session_path, settings):
             plot_rf_size_histogram(folder, title, thresholds, gauss[good])
         if settings["explained_variance"]:
             plot_ev_histogram(folder, title, rf["explainedVariance"], rf["pValues"], r["settings"]["max_p_val"])
-        if settings["rf_maps"]:
+        if settings["rf_maps"] or settings["strf"]:
             for kind, neurons in (("good", good_ranked[:settings["n_rf_maps_good"]]),
                                   ("significant", significant_ranked[:settings["n_rf_maps_significant"]])):
                 for n in neurons:
-                    plot_rf_map(folder / "rfMaps" / kind, title, n, rf, maps, gauss, edges, azimuth_limits, meta)
+                    if settings["rf_maps"]:
+                        plot_rf_map(folder, title, kind, n, rf, maps, gauss, edges, azimuth_limits, meta)
+                    if settings["strf"]:
+                        plot_strf(folder, title, kind, n, rf, maps, gauss, edges, meta)
         if settings["predicted_vs_actual"] or settings["explained_variance"]:
             # Traces as fit, rebuilt once; the stimulus EV over all samples (as in the shift test) is also pooled below.
             t_samples, z_traces, prediction, stim_prediction = model_traces(one, session_path, fov, rf, meta)
@@ -228,8 +250,7 @@ def plot_session(one, session_path, settings):
             neurons = good_ranked[:5] + ([median_ev] if median_ev not in good_ranked[:5] else [])
             for n in neurons:
                 note = "neuron with median EV" if n == median_ev else "best peak/noise"
-                plot_predicted_vs_actual(folder / "predictedVsActual", title, note, n, rf, t_samples, z_traces,
-                                         prediction, ev_all)
+                plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, prediction, ev_all)
         if settings["peak_time_courses"] and good_ranked:
             plot_peak_time_courses(folder, title, good_ranked[:5], rf, maps, gauss, edges, meta)
         if settings["roi_overlays"] or settings["rf_roi_overlay"] or settings["rf_position_overlays"]:
@@ -248,11 +269,7 @@ def plot_session(one, session_path, settings):
         plot_folders[fov] = folder
 
     # %% All FOVs pooled
-    folder = (plot_root(session_path, settings["output_dir"]) / "session" / VARIANTS[signal]
-              / max(r["revision"] for r in runs))
-    if folder.exists():
-        shutil.rmtree(folder)  # old plots of this run
-    folder.mkdir(parents=True)
+    folder = folder_for(session_path / "alf" / FIGURES, "session", max(r["revision"] for r in runs))
     title = (f"{session_path.session_path_short()} session {signal} ("
              + ", ".join(f"{r['name']} #{r['revision']}# {r['meta']['stimulusCrop']['hemisphere']}" for r in runs)
              + ")")
@@ -307,14 +324,63 @@ def plot_session(one, session_path, settings):
                     plot_rf_position_overlay(folder, title, mosaic, masks, roi_index, gauss, significant, good,
                                              edges, azimuth_limits, coordinate, good_only, fov_labels)
     plot_folders["session"] = folder
+
+    # Figures inside the session: re-index the ONE root so One instances created from now on find them; `one` reloads
+    # its index.
+    if settings["output_dir"] is None:
+        make_parquet_db(one.cache_dir)
+        one.load_cache()
     return plot_folders
 
 
-def save(fig, folder, name):
-    """Save fig as folder/name.png and folder/name.svg (no dots in name: not an ALF dataset)."""
-    folder.mkdir(parents=True, exist_ok=True)
+def plot_roi_with_overlays(one, session_path, settings, fov, roi):
+    """Figures of one ROI and the overlay figures of its run, saved in settings["output_dir"] (required).
+
+    settings: signal and revision choose the run, as in plot_session. The overlay figures (roi_overlays,
+    rf_roi_overlay, rf_position_overlays) of each FOV and of the pooled session are made by plot_session with its
+    other figures off, in <output_dir>/FOV_XX/ and <output_dir>/session/. Then, in <output_dir>/<FOV of the ROI>/, the
+    ROI's RF map and stRF (significant RF) and its trace with the model prediction (fitted neuron); fov is the FOV
+    collection ("alf/FOV_00"), roi the ROI's row in its mpciROIs. Returns the output folder.
+    """
+    settings = {**DEFAULT_PLOT_SETTINGS, **settings}
+    if not settings["output_dir"]:
+        raise ValueError("plot_roi_with_overlays needs settings['output_dir']")
+    plot_session(one, session_path, {**settings, "gaussian_coverage": False, "rf_size": False,
+                                     "explained_variance": False, "rf_maps": False, "strf": False,
+                                     "predicted_vs_actual": False, "peak_time_courses": False,
+                                     "roi_overlays": True, "rf_roi_overlay": True, "rf_position_overlays": True})
+
+    session_path = ALFPath(session_path)
+    _, runs = load_runs(one, session_path, settings["signal"], settings["revision"])
+    r = next((r for r in runs if r["fov"] == fov), None)
+    neuron = np.flatnonzero(r["rf"]["mpciROIs"] == roi) if r else []
+    if not len(neuron):
+        print(f"{fov} ROI {roi}: not fitted in the run, so no figures of its own")
+        return Path(settings["output_dir"])
+    n, rf, meta = int(neuron[0]), r["rf"], r["meta"]
+    folder, title = Path(settings["output_dir"]) / r["name"], run_title(session_path, r)
+    print(f"{fov} ROI {roi}: plotting -> {folder}")
+    if r["significant"][n]:
+        kind = "good" if r["good"][n] else "significant"
+        azimuth_limits = azimuth_window(r["edges"], settings["azimuth_range_contra_deg"])
+        plot_rf_map(folder, title, kind, n, rf, r["maps"], r["gauss"], r["edges"], azimuth_limits, meta)
+        plot_strf(folder, title, kind, n, rf, r["maps"], r["gauss"], r["edges"], meta)
+    t_samples, z_traces, prediction, stim_prediction = model_traces(one, session_path, fov, rf, meta)
+    plot_predicted_vs_actual(folder, title, "selected ROI", n, rf, t_samples, z_traces, prediction,
+                             explained_variance(z_traces, stim_prediction))
+    return Path(settings["output_dir"])
+
+
+def run_title(session_path, r):
+    """Title of a FOV's run: session, FOV, signal, revision and hemisphere."""
+    return (f"{session_path.session_path_short()} {r['name']} {r['signal']} #{r['revision']}# "
+            f"({r['meta']['stimulusCrop']['hemisphere']} hemisphere)")
+
+
+def save(fig, folder, figure):
+    """Save fig as the ALF datasets folder/_ss_averageRFFigure.<figure>.png and .svg."""
     for extension in ("png", "svg"):
-        fig.savefig(folder / f"{name}.{extension}", dpi=200)
+        fig.savefig(folder / to_alf("averageRFFigure", figure, extension, namespace="ss"), dpi=200)
 
 
 def chosen_rf(rf, maps, n):
@@ -415,10 +481,10 @@ def plot_ev_histogram(folder, title, ev, p_values, max_p_val):
     save(fig, folder, "evHistogram")
 
 
-def plot_rf_map(folder, title, n, rf, maps, gauss, edges, azimuth_limits, meta):
+def plot_rf_map(folder, title, kind, n, rf, maps, gauss, edges, azimuth_limits, meta):
     """4. RF of neuron n in its chosen subfield at its optimal delay, with the 2-sigma Gaussian ellipse.
 
-    azimuth_limits zooms the x axis.
+    kind ("good" or "significant") and the ROI name the figure, e.g. rfMapGoodRoi0012. azimuth_limits zooms the x axis.
     """
     delay = rf["optimalDelays"][n]
     frame = chosen_rf(rf, maps, n)[:, :, delay]  # [cols x rows]
@@ -435,7 +501,86 @@ def plot_rf_map(folder, title, n, rf, maps, gauss, edges, azimuth_limits, meta):
     ax.set_title(f"{title}\nROI {roi} | {SUBFIELD_NAMES[rf['bestSubfields'][n]]} | "
                  f"delay {meta['rfDelays'][delay]:.3f} s | EV {rf['explainedVariance'][n]:.3f}, "
                  f"p {rf['pValues'][n]:.3f}, peak/noise {rf['peakToNoise'][n]:.2f}", fontsize=9)
-    save(fig, folder, f"roi{roi:04d}")
+    save(fig, folder, f"rfMap{kind.capitalize()}Roi{roi:04d}")
+
+
+def strf_traces(rf, maps, gauss, edges, delays, n):
+    """Spatio-temporal RF of neuron n laid out on the stimulus screen: one trace per stimulus square, at its position.
+
+    Each trace is the RF over delays after the square appears (chosen subfield, sign-corrected so the peak is
+    positive; never-stimulated squares are 0). The delays span 80% of the square's width and the largest |RF| 45% of
+    its height. Also used by the app (UIApp/viewer.py).
+    Returns a dict: traces, a list of (x, y, inside) per square, inside when the square's centre lies in the ellipse
+    holding STRF_ELLIPSE_FRACTION of the fitted Gaussian; ellipse (x, y); x_span (deg spanned by the delays), y_scale
+    (deg per RF unit), peak (largest |RF|), row_height (deg).
+    """
+    strf = np.nan_to_num(chosen_rf(rf, maps, n))  # [cols x rows x delays]
+    n_cols, n_rows = strf.shape[:2]
+    left, right, bottom, top = edges
+    col_width, row_height = (right - left) / n_cols, (top - bottom) / n_rows
+    col_centres = left + (np.arange(n_cols) + 0.5) * col_width
+    row_centres = bottom + (np.arange(n_rows) + 0.5) * row_height
+
+    # Ellipse holding STRF_ELLIPSE_FRACTION of the Gaussian: Mahalanobis radius r with 1 - exp(-r^2 / 2) = fraction
+    _, x0, sx, y0, sy, rotation = gauss[n]
+    radius = np.sqrt(-2 * np.log(1 - STRF_ELLIPSE_FRACTION))
+    t = np.linspace(0, 2 * np.pi, 200)
+    u, v = radius * sx * np.cos(t), radius * sy * np.sin(t)
+    ellipse = x0 + u * np.cos(rotation) - v * np.sin(rotation), y0 + u * np.sin(rotation) + v * np.cos(rotation)
+
+    delays = np.asarray(delays)
+    fraction = (delays - delays[0]) / ((delays[-1] - delays[0]) or 1)
+    peak = np.abs(strf).max() or 1
+    x_span, y_scale = 0.8 * col_width, 0.45 * row_height / peak
+    traces = []
+    for col in range(n_cols):
+        for row in range(n_rows):
+            dx, dy = col_centres[col] - x0, row_centres[row] - y0
+            a = (dx * np.cos(rotation) + dy * np.sin(rotation)) / sx
+            b = (-dx * np.sin(rotation) + dy * np.cos(rotation)) / sy
+            traces.append((col_centres[col] - x_span / 2 + x_span * fraction,
+                           row_centres[row] + y_scale * strf[col, row],
+                           sx > 0 and sy > 0 and a ** 2 + b ** 2 <= radius ** 2))
+    return {"traces": traces, "ellipse": ellipse, "x_span": x_span, "y_scale": y_scale, "peak": peak,
+            "row_height": row_height}
+
+
+def plot_strf(folder, title, kind, n, rf, maps, gauss, edges, meta):
+    """4b. Spatio-temporal RF of neuron n over the whole stimulus screen: one trace per stimulus square (see
+    strf_traces), thick for the squares inside the dotted ellipse (STRF_ELLIPSE_FRACTION of the fitted Gaussian).
+
+    Scale bars of 0.5 s and half the largest |RF| below the bottom row. kind ("good" or "significant") and the ROI
+    name the figure, e.g. stRFGoodRoi0012.
+    """
+    left, right, bottom, top = edges
+    delays = np.asarray(meta["rfDelays"])
+    layout = strf_traces(rf, maps, gauss, edges, delays, n)
+    roi = rf["mpciROIs"][n]
+    strip = 0.7 * layout["row_height"]  # room for the scale bars below the bottom row
+    fig = Figure(figsize=(min(18, 2.5 + 4.2 * (right - left) / (top - bottom + strip)), 5.2), layout="constrained")
+    ax = fig.subplots()
+    for x, y, inside in layout["traces"]:
+        ax.plot(x, y, color="black", linewidth=2.2 if inside else 0.7)
+    ax.plot(*layout["ellipse"], color="#1a9641", linestyle=":", linewidth=2)
+
+    # Scale bars: 0.5 s and half the largest |RF|, at the right end of the strip
+    peak, x_span = layout["peak"], layout["x_span"]
+    bar_x, bar_y = right - 0.1 * x_span, bottom - 0.8 * strip
+    bar_t = 0.5 / ((delays[-1] - delays[0]) or 1) * x_span
+    ax.plot([bar_x - bar_t, bar_x], [bar_y, bar_y], color="black", linewidth=1.5)
+    ax.text(bar_x - bar_t - 0.1 * x_span, bar_y, "0.5 s", ha="right", va="center", fontsize=8)
+    ax.plot([bar_x, bar_x], [bar_y, bar_y + layout["y_scale"] * peak / 2], color="black", linewidth=1.5)
+    ax.text(bar_x, bar_y + layout["y_scale"] * peak / 2 + 0.05 * layout["row_height"], f"{peak / 2:.3g}",
+            ha="right", va="bottom", fontsize=8)
+    ax.set(xlim=(left, right), ylim=(bottom - strip, top), aspect="equal", xlabel=AZIMUTH_LABEL,
+           ylabel="Elevation (deg)")
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.set_title(f"{title}\nROI {roi} | {SUBFIELD_NAMES[rf['bestSubfields'][n]]} | RF over delays "
+                 f"{delays[0]:.1f}-{delays[-1]:.1f} s, one trace per square | EV {rf['explainedVariance'][n]:.3f}, "
+                 f"p {rf['pValues'][n]:.3f}, peak/noise {rf['peakToNoise'][n]:.2f} | dotted ellipse: "
+                 f"{STRF_ELLIPSE_FRACTION:.0%} of the Gaussian", fontsize=9)
+    save(fig, folder, f"stRF{kind.capitalize()}Roi{roi:04d}")
 
 
 def model_traces(one, session_path, fov, rf, meta):
@@ -450,8 +595,9 @@ def model_traces(one, session_path, fov, rf, meta):
     n_rows, n_cols = run["sparse_noise_shape"]["rows"], run["sparse_noise_shape"]["columns"]
 
     # Stimulus and step 1a: design [time x (delays * kept pixels)]
-    t_stim = one.load_dataset(session_path, "_ibl_passiveRFM.times.npy", collection="alf")
-    raw_path = one.load_dataset(session_path, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data")
+    t_stim = one.load_dataset(session_path, "_ibl_passiveRFM.times.npy", collection="alf", check_hash=False)
+    raw_path = one.load_dataset(session_path, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data",
+                                check_hash=False)
     frames = np.fromfile(raw_path, dtype=np.int8).reshape(len(t_stim), n_cols, n_rows)
     frames = np.select([frames == -1, frames == 0], [-1.0, 1.0], 0.0)  # [frame x cols x rows]
     frame_dt = np.median(np.diff(t_stim))
@@ -464,7 +610,7 @@ def model_traces(one, session_path, fov, rf, meta):
 
     # Step 1b: running design [time x lags]
     if run["running_regressor"]:
-        wheel = one.load_object(session_path, "wheel", collection="alf")
+        wheel = one.load_object(session_path, "wheel", collection="alf", check_hash=False)
         model_dt = np.median(np.diff(t_toeplitz))
         run_time_limits = run["run_time_limits"]
         run_bins = np.arange(floor(run_time_limits[0] / model_dt), ceil(run_time_limits[1] / model_dt) + 1)
@@ -480,8 +626,8 @@ def model_traces(one, session_path, fov, rf, meta):
         running = np.zeros((len(t_toeplitz), 0))
 
     # Step 2: calcium traces
-    mpci = one.load_object(session_path, "mpci", collection=fov)
-    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute="mpciROITypes")
+    mpci = one.load_object(session_path, "mpci", collection=fov, check_hash=False)
+    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute="mpciROITypes", check_hash=False)
     if run["signal"] == "traces":
         roi_index = np.flatnonzero((rois.mpciROITypes == 1) & mpci.ROIActivityF.any(0))
         F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), run["smoothing_sigma"])
@@ -534,7 +680,7 @@ def plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, pr
     ax.set(xlabel="Time (s)", ylabel="z-scored activity")
     ax.set_title(f"{title}\nROI {roi} ({note}) | EV {ev_all[n]:.3f} all samples, {rf['explainedVariance'][n]:.3f} "
                  f"cross-validated | p {rf['pValues'][n]:.3f} | peak/noise {rf['peakToNoise'][n]:.2f}", fontsize=9)
-    save(fig, folder, f"roi{roi:04d}")
+    save(fig, folder, f"predictedVsActualRoi{roi:04d}")
 
 
 def plot_peak_time_courses(folder, title, neurons, rf, maps, gauss, edges, meta):

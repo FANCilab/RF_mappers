@@ -31,6 +31,7 @@
   .badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: var(--bg); color: var(--muted); white-space: nowrap; }
   .badge.good { background: var(--good-soft); color: var(--good); font-weight: 600; }
   .all { margin-bottom: 12px; }
+  .pooled { margin-bottom: 14px; }
   main { overflow-y: auto; padding: 18px 24px 40px; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; position: sticky; top: -18px; z-index: 2;
              background: var(--bg); padding: 12px 0; margin: -18px 0 8px; }
@@ -103,9 +104,11 @@ const TYPES = [
   {key: "rois", label: "ROIs", session: "neuronOverlays", fov: "roiOverlays"},
   {key: "size", label: "RF size", session: "rfSize", fov: "rfSizeHistogram"},
   {key: "ev", label: "Expl. variance", session: "evLines", fov: "evHistogram"},
+  // RF kernels of the good RFs (MOsTimeCourses), one figure per session; "All sessions" also shows the pooled one
+  {key: "timecourses", label: "Time courses", session: "timeCourses", fov: "timeCourses", sessionOnly: true},
 ];
-const EXTRA_GROUPS = [["rfMaps/good/", "RF maps, good"], ["rfMaps/significant/", "RF maps, significant"],
-                      ["predictedVsActual/", "Predicted vs actual"], ["peakTimeCourses", "Peak time courses"]];
+const EXTRA_GROUPS = [["rfMapGood", "RF maps, good"], ["rfMapSignificant", "RF maps, significant"],
+                      ["predictedVsActual", "Predicted vs actual"], ["peakTimeCourses", "Peak time courses"]];
 let data, sessions = {}, byKey = {};
 let state = {session: "all", type: "centre", good: false, scope: "session"};
 
@@ -155,7 +158,7 @@ function renderSidebar() {
 }
 
 function toolbar() {
-  const scopes = state.session === "all" ? [] : ["session", ...sessions[state.session].fovs];
+  const scopes = state.session === "all" || typeOf(state.type).sessionOnly ? [] : ["session", ...sessions[state.session].fovs];
   const goodOk = typeOf(state.type).good;
   return `<div class="toolbar">
     <div class="group">${TYPES.map(t => `<button data-type="${t.key}" class="${t.key === state.type ? "on" : ""}">${t.label}</button>`).join("")}</div>
@@ -168,7 +171,8 @@ function toolbar() {
 function figureCard(session, scope, title, clickable) {
   const fig = find(session, scope, figureName(state.type, scope, state.good));
   const s = sessions[session];
-  const meta = `${scopeLabel(scope)}${s.preprocessing ? " · " + esc(s.preprocessing) : ""}${fig ? " · rev " + esc(fig.revision) : ""}`;
+  const meta = fig && fig.note ? esc(fig.note)
+             : `${scopeLabel(scope)}${s.preprocessing ? " · " + esc(s.preprocessing) : ""}${fig ? " · rev " + esc(fig.revision) : ""}`;
   const links = fig ? `<a href="${url(fig.png)}" target="_blank" onclick="event.stopPropagation()">PNG</a>${fig.svg ? `<a href="${url(fig.svg)}?download" onclick="event.stopPropagation()">SVG</a>` : ""}` : "";
   const body = fig ? `<div class="figure" data-png="${esc(fig.png)}"><img loading="lazy" src="${url(fig.png)}" alt="${esc(title)}"></div>`
                    : `<div class="missing">No ${esc(typeOf(state.type).label)} figure${state.good ? " (good RFs only)" : ""} for this selection</div>`;
@@ -183,34 +187,46 @@ function extras(session, scope) {
     const group = figs.filter(f => f.name.startsWith(prefix));
     if (!group.length) return "";
     return `<h3>${label} (${group.length})</h3><div class="thumbs">${group.map(f =>
-      `<div class="thumb" data-png="${esc(f.png)}"><img loading="lazy" src="${url(f.png)}" alt=""><span>${esc(f.name.split("/").pop())}</span></div>`).join("")}</div>`;
+      `<div class="thumb" data-png="${esc(f.png)}"><img loading="lazy" src="${url(f.png)}" alt=""><span>${esc(f.name.slice(prefix.length) || f.name)}</span></div>`).join("")}</div>`;
   }).join("");
 }
 
+function pooledCard() {
+  const fig = data.timeCourses.find(f => f.name === "allSessions");
+  if (!fig) return "";
+  const links = `<a href="${url(fig.png)}" target="_blank">PNG</a>${fig.svg ? `<a href="${url(fig.svg)}?download">SVG</a>` : ""}`;
+  return `<div class="card pooled"><header><h2>All sessions pooled</h2><span class="meta">${esc(fig.note)}</span>${links}</header>
+    <div class="figure" data-png="${esc(fig.png)}"><img loading="lazy" src="${url(fig.png)}" alt="All sessions pooled"></div></div>`;
+}
+
 function render() {
-  if (state.session !== "all" && !["session", ...sessions[state.session].fovs].includes(state.scope)) state.scope = "session";
+  const sessionOnly = typeOf(state.type).sessionOnly;
+  if (state.session !== "all" && (sessionOnly || !["session", ...sessions[state.session].fovs].includes(state.scope))) state.scope = "session";
   writeHash();
   renderSidebar();
   let html = toolbar();
   if (state.session === "all") {
-    html += `<div class="grid">${data.sessions.map(s => figureCard(s.session, "session", s.session, true)).join("")}</div>`;
+    html += (sessionOnly ? pooledCard() : "") +
+            `<div class="grid">${data.sessions.map(s => figureCard(s.session, "session", s.session, true)).join("")}</div>`;
   } else {
     html += figureCard(state.session, state.scope, state.session, false);
     if (state.scope !== "session") html += extras(state.session, state.scope);
-    else html += `<h3>Per-FOV figures</h3><div class="meta" style="color:var(--muted)">Choose a FOV above for RF maps, predicted vs actual traces and peak time courses.</div>`;
+    else if (!sessionOnly) html += `<h3>Per-FOV figures</h3><div class="meta" style="color:var(--muted)">Choose a FOV above for RF maps, predicted vs actual traces and peak time courses.</div>`;
   }
   $("main").innerHTML = html;
   for (const b of document.querySelectorAll("[data-type]")) b.onclick = () => set({type: b.dataset.type});
   for (const b of document.querySelectorAll("[data-scope]")) b.onclick = () => set({scope: b.dataset.scope});
   const good = $("good"); if (good) good.onchange = () => set({good: good.checked});
   for (const c of document.querySelectorAll("[data-open]")) c.onclick = () => set({session: c.dataset.open, scope: "session"});
-  if (state.session !== "all") for (const f of document.querySelectorAll("[data-png]")) f.onclick = () => openLightbox(f.dataset.png);
+  for (const f of document.querySelectorAll(state.session !== "all" ? "[data-png]" : ".pooled [data-png]"))
+    f.onclick = () => openLightbox(f.dataset.png);
 }
 
 function openLightbox(png) {
-  const fig = data.figures.find(f => f.png === png);
+  const fig = data.figures.find(f => f.png === png) || data.timeCourses.find(f => f.png === png);
   $("lightbox-img").src = url(png);
-  $("lightbox-caption").textContent = `${fig.session} · ${scopeLabel(fig.scope)} · ${fig.name}`;
+  $("lightbox-caption").textContent = fig.session ? `${fig.session} · ${scopeLabel(fig.scope)} · ${fig.name}`
+                                                  : "All sessions pooled · time courses";
   $("lightbox-png").href = url(png);
   $("lightbox-svg").style.display = fig.svg ? "" : "none";
   if (fig.svg) $("lightbox-svg").href = url(fig.svg) + "?download";
@@ -235,6 +251,7 @@ fetch("/api/figures").then(r => r.json()).then(d => {
   data = d;
   for (const s of d.sessions) sessions[s.session] = s;
   for (const f of d.figures) byKey[`${f.session}|${f.scope}|${f.name}`] = f;
+  d.timeCourses = d.timeCourses || [];
   $("summary").textContent = `${d.sessions.length} sessions · ${d.figures.length} figures`;
   readHash();
   render();
