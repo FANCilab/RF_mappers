@@ -32,7 +32,7 @@ DEFAULT_SETTINGS = {
     "smoothing_sigma": 2,               # step 2b: Gaussian smoothing of F and Fneu (imaging samples); traces only
     "high_pass_s": 2,                   # step 2b: subtract a moving median of this many s after neuropil correction;
                                         # traces only, None = off
-    "deconv_smoothing_sigma": 4,        # step 2b: Gaussian smoothing (imaging samples); deconvolved only, None = off
+    "deconv_smoothing_sigma": None,     # step 2b: Gaussian smoothing (imaging samples); deconvolved only, None = off
     "padding": 10,                      # step 2c: s of calcium kept around the stimulus period
     "max_nan_fraction": 0.1,            # step 2d: neurons with at most this NaN fraction are zero-filled
     "lambdas": np.logspace(-4, -1, 4),  # step 3: ridge penalties tried
@@ -61,7 +61,7 @@ def map_average_rf(one, session_path, settings):
     settings must contain sparse_noise_shape (rows, columns) and stimulus_edges_deg
     (left, right, bottom, top); any other key overrides DEFAULT_SETTINGS.
     settings["signal"] chooses the activity that is fit: "traces" (F, smoothed, neuropil-corrected
-    and high-pass filtered) or "deconvolved" (Suite2p spikes, smoothed).
+    and high-pass filtered) or "deconvolved" (Suite2p spikes, smoothed if deconv_smoothing_sigma).
     settings["running_regressor"] adds running speed as extra predictors; RF
     significance is then judged on the stimulus part of the model only.
     settings["l1_enabled"] adds an L1 penalty (settings["l1_lambdas"], chosen by cross-validation
@@ -207,7 +207,7 @@ def map_average_rf(one, session_path, settings):
                 window = round(high_pass_s / np.median(np.diff(mpci.times)))
                 ca_traces -= pd.DataFrame(ca_traces).rolling(window, center=True, min_periods=1).median().to_numpy()
         else:
-            # a-b. Curated neurons, Gaussian-smoothed deconvolved activity.
+            # a-b. Curated neurons, deconvolved activity (Gaussian-smoothed if deconv_smoothing_sigma).
             roi_index = np.flatnonzero(rois.mpciROITypes == 1)
             ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
             if deconv_smoothing_sigma:
