@@ -1,9 +1,12 @@
 """RF-mapping app.
 
 Left side (connected): the raw, processed and ONE root folders; the raw sessions (<raw>/2P/<subject>/<YYYYMMDD>/<n>,
-loaded as the tree is expanded; light green once converted) and, next to them, the RF runs of the
+loaded as the tree is expanded; light green once converted, then expandable to the session's files and folders in the
+ONE root, any of which selects the session; a dataset has a "?" whose tooltip is its documentation and its dimensions
+in the file) and, next to them, the RF runs of the
 session selected (the latest selected first; the run selected is highlighted); the session and its number of FOVs,
-and the steps with their settings: convert to ONE (stimulus, exporters detected for the session) and map average RF
+and the steps with their settings: convert to ONE (every exporter that finds data in the session, each with its settings
+in its own group: 2P, sparse noise, wheel) and map average RF
 (main settings in the panel, all of them in a popup), each with its own button. Joint map chooses, in a popup, other
 sessions of the same Suite2p run (same ROIs) to map together with the session: those not yet converted are converted
 then, with the session's exporter settings and batch, and their FOVs join the hemisphere choices; Map average RF then
@@ -18,18 +21,22 @@ popup.
 Run from the repo folder: .venv/Scripts/python.exe UIApp/app.py
 """
 import ast
+import html
+import inspect
+import io
 import json
 import logging
 import re
 import sys
 import warnings
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                               QFormLayout, QGroupBox, QHBoxLayout, QMessageBox,
+                               QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QMessageBox,
                                QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
                                QVBoxLayout, QWidget)
@@ -38,6 +45,11 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from mapAverageRF import DEFAULT_SETTINGS  # noqa: E402
 from one.alf.exceptions import ALFWarning  # noqa: E402
+from one.alf.spec import is_valid  # noqa: E402
+from OneConverter import explain_dataset  # noqa: E402
+from OneConverter.exporters.mpci import MpciExporter  # noqa: E402  (exporters: their default settings)
+from OneConverter.exporters.sparse_noise import SparseNoiseExporter  # noqa: E402
+from OneConverter.exporters.wheel import WheelExporter  # noqa: E402
 from viewer import Viewer  # noqa: E402  (middle and right)
 
 logging.getLogger("one").setLevel(logging.ERROR)
@@ -48,11 +60,13 @@ DEFAULT_PATHS = {"raw": "//10.233.25.135/FANCiNAS1/Data", "processed": "//10.233
                  "one_root": str(REPO / "MOsRoot")}
 PATH_LABELS = {"raw": "Raw data root", "processed": "Processed data root", "one_root": "ONE root"}
 WORKER = Path(__file__).parent / "worker.py"
-STIMULUS = {"sparse_noise_shape": (7, 27), "stimulus_edges_deg": (-135.0, 135.0, -40.0, 40.0)}  # conversion + mapping
+STIMULUS_KEYS = ("sparse_noise_shape", "stimulus_edges_deg")  # sparse-noise settings also used by mapping
+EXPORTER_TITLES = {"MpciExporter": "2P", "SparseNoiseExporter": "Sparse noise", "WheelExporter": "Wheel"}
 MAIN_MAP_SETTINGS = ("signal", "rf_time_limits", "n_shifts", "l1_enabled", "running_regressor")
 META_NAME = "_ss_averageRFRun.meta.json"
 ROLE = Qt.UserRole
 CONVERTED_COLOR = QColor("#c8eec8")  # sessions converted into the ONE root, and their date and subject folders
+HELP_COLOR = QColor("#1f5fbf")  # the "?" of a dataset in the session tree
 MAIN_BUTTON = ("QPushButton {background: #1f5fbf; color: white; font-weight: bold; font-size: 11pt; min-height: 40px;"
                " border-radius: 4px; padding: 0 14px;} QPushButton:hover {background: #2a6fd6;}"
                " QPushButton:disabled {background: #c9c9c9; color: #7a7a7a;}")  # Convert to ONE, Map average RF, Save plots
@@ -207,6 +221,45 @@ def subfolders(folder, pattern):
     return [p.name for p in Path(folder).iterdir() if p.is_dir() and re.fullmatch(pattern, p.name)]
 
 
+def file_dimensions(path):
+    """Dimensions of a dataset as stored in its file, read without loading the data: shape and type of an array
+    (.npy, .sparse_npz), keys of a JSON object, otherwise the file size."""
+    if path.suffix == ".npy":
+        with open(path, "rb") as file:
+            version = np.lib.format.read_magic(file)
+            read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                           else np.lib.format.read_array_header_2_0)
+            shape, _, dtype = read_header(file)
+        return f"[{', '.join(map(str, shape))}], {dtype}"
+    if path.suffix == ".sparse_npz":
+        with np.load(path) as stored:
+            return (f"[{', '.join(map(str, stored['shape']))}], {stored['data'].dtype}, sparse: "
+                    f"{stored['data'].size:,} non-zero values")
+    if path.suffix == ".json":
+        content = json.loads(path.read_text())
+        if isinstance(content, dict):
+            return "keys " + ", ".join(content)
+    return f"{path.stat().st_size:,} bytes"
+
+
+class DatasetItem(QTreeWidgetItem):
+    """A dataset file in the session tree, with a "?" in column 1 whose tooltip (built on the first hover) is the
+    dataset's documentation and its dimensions in the file."""
+
+    def __init__(self, parent, path, tooltip):
+        super().__init__(parent, [path.name, "?"])
+        self.path, self.tooltip, self.tip = path, tooltip, None
+        self.setTextAlignment(1, Qt.AlignCenter)
+        self.setForeground(1, QBrush(HELP_COLOR))
+
+    def data(self, column, role):
+        if column == 1 and role == Qt.ToolTipRole:
+            if self.tip is None:
+                self.tip = self.tooltip(self.path)
+            return self.tip
+        return super().data(column, role)
+
+
 class App(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -216,7 +269,7 @@ class App(QMainWindow):
         self.detected = {}  # (paths, session) -> exporters and their settings
         self.batches = {}  # (paths, session) -> Suite2p runs holding the session (event of the worker's batches step)
         self.job_started = set()  # steps of the running job that have started (a joint map may also convert)
-        self.exporter_fields = {}  # exporter -> (checkbox, {setting: field})
+        self.found = None  # exporters detected for the session selected, with their settings (None: not detected)
         self.viewer = Viewer()
         self.viewer.save_button.setStyleSheet(MAIN_BUTTON)
         self.viewer.save_button.clicked.connect(self.save_plots)
@@ -248,7 +301,12 @@ class App(QMainWindow):
         self.scanned = None
 
         self.tree = QTreeWidget()  # raw sessions; light green once converted into the ONE root
-        self.tree.setHeaderLabels(["Session"])
+        self.tree.setHeaderLabels(["Session", ""])  # 1: the "?" of the datasets of a converted session
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
+        self.tree.setColumnWidth(1, 20)
+        self.tree.setTextElideMode(Qt.ElideMiddle)  # long dataset names keep their attribute and extension
         self.tree.itemExpanded.connect(self.on_expand)
         self.tree.currentItemChanged.connect(self.on_tree)
         self.run_list = QTreeWidget()  # RF runs (revisions) of the session selected
@@ -276,15 +334,38 @@ class App(QMainWindow):
 
         convert = QGroupBox("1. Convert to ONE")
         layout = QVBoxLayout(convert)
-        form = QFormLayout()
-        self.stimulus = {key: QLineEdit(as_text(value)) for key, value in STIMULUS.items()}
-        form.addRow("Sparse-noise shape (rows, cols)", self.stimulus["sparse_noise_shape"])
-        form.addRow("Stimulus edges (deg: L, R, B, T)", self.stimulus["stimulus_edges_deg"])  # also used by mapping
-        layout.addLayout(form)
-        self.exporter_form = QFormLayout()
+        self.detection = QLabel()  # detection of the exporters of the session selected
+        self.detection.setWordWrap(True)
+        layout.addWidget(self.detection)
+        # One group per exporter: every exporter that finds data in the session is exported, with these settings
+        self.exporter_groups = {name: QGroupBox(title) for name, title in EXPORTER_TITLES.items()}
+        form = QFormLayout(self.exporter_groups["MpciExporter"])
+        self.batch = QComboBox()  # Suite2p runs holding the session, listed when its exporters are detected
+        self.batch.setPlaceholderText("listed once the session's exporters are detected")
+        self.mid_frame_times = QCheckBox(checked=MpciExporter.settings["mid_frame_times"])
+        self.mid_frame_times.setToolTip("Time each FOV at the middle of its share of the frame (DI3) window, "
+                                        "instead of at its start.")
+        form.addRow("Suite2p run", self.batch)
+        form.addRow("Mid-frame times", self.mid_frame_times)
+        form = QFormLayout(self.exporter_groups["SparseNoiseExporter"])
+        self.stimulus = {key: QLineEdit(as_text(SparseNoiseExporter.settings[key])) for key in STIMULUS_KEYS}
+        self.stimulus["stimulus_edges_deg"].setToolTip("Also used by Map average RF.")
+        form.addRow("Shape (rows, cols)", self.stimulus["sparse_noise_shape"])
+        form.addRow("Edges (deg: L, R, B, T)", self.stimulus["stimulus_edges_deg"])
+        self.stimulus_values = {}  # byte value of each square colour in SparseNoise_Log.bin
+        for colour, value in SparseNoiseExporter.settings["stimulus_values"].items():
+            self.stimulus_values[colour] = QSpinBox(minimum=-128, maximum=255, value=value)
+            self.stimulus_values[colour].setToolTip(f"Byte value of the {colour} squares in SparseNoise_Log.bin.")
+            form.addRow(f"{colour.capitalize()} value", self.stimulus_values[colour])
+        form = QFormLayout(self.exporter_groups["WheelExporter"])
+        self.encoder_counts = QSpinBox(minimum=1, maximum=10 ** 7,
+                                       value=WheelExporter.settings["encoder_counts_per_revolution"])
+        form.addRow("Encoder counts per revolution", self.encoder_counts)
+        for group in self.exporter_groups.values():
+            group.layout().setRowWrapPolicy(QFormLayout.WrapLongRows)  # narrow panel: field under its label
+            layout.addWidget(group)
         self.force_export = QCheckBox("Export again (deletes the session's RF runs and plots)")
         self.force_export.toggled.connect(self.on_force_export)
-        layout.addLayout(self.exporter_form)
         layout.addWidget(self.force_export)
         layout.addWidget(self.action_row("Convert to ONE", ["convert"]))
 
@@ -412,23 +493,90 @@ class App(QMainWindow):
         return sessions
 
     def paint(self, item):
-        """Light green: the session, or a session of the subject or date, is converted."""
+        """Light green: the session, or a session of the subject or date, is converted; a file or folder of a
+        converted session too. A converted session can be expanded to its folder in the ONE root."""
         data = item.data(0, ROLE)
-        key = (data["subject"], data.get("date"), data.get("number"))[:("subject", "date", "session").index(
-            data["kind"]) + 1]
+        level = {"subject": 1, "date": 2, "session": 3, "path": 3}[data["kind"]]
+        key = (data["subject"], data.get("date"), data.get("number"))[:level]
         converted = any(session[:len(key)] == key for session in self.converted)
-        item.setBackground(0, QBrush(CONVERTED_COLOR) if converted else QBrush())
+        for column in range(self.tree.columnCount()):
+            item.setBackground(column, QBrush(CONVERTED_COLOR) if converted else QBrush())
+        if data["kind"] == "session":
+            item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator if converted
+                                         else QTreeWidgetItem.DontShowIndicator)
+            if not converted:
+                self.take_children(item)
+
+    def take_children(self, item):
+        """Remove the children of item; the item selected, if one of them, becomes item itself (the same session),
+        without reselecting the session (which would reset its run selected)."""
+        self.tree.blockSignals(True)
+        current = self.tree.currentItem()
+        while current is not None and current is not item:
+            current = current.parent()
+        if current is item:
+            self.tree.setCurrentItem(item)
+        item.takeChildren()
+        self.tree.blockSignals(False)
 
     def repaint_tree(self):
         self.converted = self.converted_sessions()
-        iterator = QTreeWidgetItemIterator(self.tree)
-        while iterator.value():
-            self.paint(iterator.value())
+        items, iterator = [], QTreeWidgetItemIterator(self.tree)
+        while iterator.value():  # all items first: painting a session may remove its children
+            items.append(iterator.value())
             iterator += 1
+        for item in items:
+            self.paint(item)
+
+    def list_contents(self, item):
+        """Files and folders (folders first) of a converted session's folder in the ONE root, or of one of its
+        folders; listed again at each expand, as runs and plots are added."""
+        data = item.data(0, ROLE)
+        folder = Path(data["path"]) if data["kind"] == "path" else self.session_path(data)
+        self.take_children(item)
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+        except OSError as error:
+            self.status.setText(f"<b>Cannot read {folder}</b>: {error}")
+            entries = []
+        for entry in entries:
+            if entry.is_file() and is_valid(entry.name):  # an ALF dataset: "?" with its documentation
+                child = DatasetItem(item, entry, self.dataset_tooltip)
+            else:
+                child = QTreeWidgetItem(item, [entry.name])
+            child.setData(0, ROLE, {**data, "kind": "path", "path": str(entry)})
+            if entry.is_dir():
+                child.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+            self.paint(child)
+        if not entries:
+            item.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
+
+    def dataset_tooltip(self, path):
+        """Tooltip of a dataset's "?": its dimensions in the file and its documentation (explain_dataset, from
+        dataset_types.json of the ONE root)."""
+        try:
+            dimensions = file_dimensions(path)
+        except (OSError, ValueError) as error:
+            dimensions = f"cannot be read ({error})"
+        if self.viewer.one is None:
+            documentation = "No documentation: the ONE root is not indexed (no sessions.pqt)."
+        else:
+            printed = io.StringIO()
+            try:
+                with redirect_stdout(printed):
+                    explain_dataset(self.viewer.one, path.name)
+                documentation = inspect.cleandoc(printed.getvalue())
+            except (KeyError, OSError, ValueError):
+                documentation = "No documentation for this dataset in dataset_types.json of the ONE root."
+        return (f"<p><b>In this file:</b> {html.escape(dimensions)}</p><hr>"
+                f"<p style='white-space:pre-wrap'>{html.escape(documentation)}</p>")
 
     def on_expand(self, item):
         data = item.data(0, ROLE)
-        if item.childCount() or data["kind"] not in ("subject", "date"):
+        if data["kind"] in ("session", "path"):
+            self.list_contents(item)
+            return
+        if item.childCount():
             return
         folder = Path(self.scanned["raw"]) / MODALITY / data["subject"]
         try:
@@ -487,6 +635,11 @@ class App(QMainWindow):
         self.run_list.blockSignals(False)
 
     def on_tree(self, item):
+        """A session, or a file or folder below it, selects the session."""
+        while item is not None and item.data(0, ROLE)["kind"] == "path":
+            item = item.parent()
+        if item is not None and item is self.session_item:  # still the same session: keep its run selected
+            return
         data = item.data(0, ROLE) if item else None
         self.select_session(item if data and data["kind"] == "session" else None)
 
@@ -541,7 +694,7 @@ class App(QMainWindow):
             if self.detector:
                 self.detector.kill()
                 self.detector = None
-            self.clear_exporters("Converted. Tick “Export again” to detect the exporters and convert again.")
+            self.show_found(None, "Converted. Tick “Export again” to detect the exporters and convert again.")
         else:
             self.detect()
 
@@ -555,14 +708,20 @@ class App(QMainWindow):
                             + (f"{fovs} FOV{'s' * (fovs != 1)}" if fovs else "not converted"))
 
     # %% Exporters of the selected session
-    def clear_exporters(self, message=""):
-        while self.exporter_form.rowCount():
-            self.exporter_form.removeRow(0)
-        self.exporter_fields = {}
-        if message:
-            label = QLabel(message)
-            label.setWordWrap(True)
-            self.exporter_form.addRow(label)
+    def show_found(self, found, message=""):
+        """Exporters detected for the session selected (None: not detected): its Suite2p runs in the 2P group, and
+        the groups of the exporters without data in the session greyed out; message: shown above the groups."""
+        self.found = found
+        self.detection.setText(message)
+        self.detection.setVisible(bool(message))
+        self.batch.clear()
+        if found and "MpciExporter" in found:
+            self.batch.addItems(found["MpciExporter"]["batch_list"])
+            self.batch.setCurrentText(found["MpciExporter"]["selected_batch"] or "")
+        for name, group in self.exporter_groups.items():
+            missing = found is not None and name not in found
+            group.setTitle(EXPORTER_TITLES[name] + (" (no data in this session)" if missing else ""))
+            group.setEnabled(not missing)
         self.update_controls()
 
     def detect(self):
@@ -570,49 +729,36 @@ class App(QMainWindow):
             self.detector.kill()
             self.detector = None
         if self.session is None:
-            self.clear_exporters("Select a session.")
+            self.show_found(None, "Select a session.")
             return
         key = json.dumps([self.scanned, self.session])
         if key in self.detected:
-            self.show_exporters(self.detected[key])
+            self.show_detected(self.detected[key])
             return
-        self.clear_exporters("Detecting exporters…")
+        self.show_found(None, "Detecting exporters…")
 
         def on_event(event):
             if event["event"] == "detected":
                 self.detected[key] = event["exporters"]
                 if json.dumps([self.scanned, self.session]) == key:
-                    self.show_exporters(event["exporters"])
+                    self.show_detected(event["exporters"])
             elif event["event"] == "error" and json.dumps([self.scanned, self.session]) == key:
-                self.clear_exporters(f"Detection failed: {event['message']}")
+                self.show_found(None, f"Detection failed: {event['message']}")
 
         self.detector = self.start_worker({"paths": self.scanned, "session": self.session, "steps": ["detect"]},
                                           on_event)
 
-    def show_exporters(self, exporters):
-        """A checkbox per exporter, its settings under it (hidden when unticked); the stimulus is set above."""
-        self.clear_exporters("" if exporters else "No exporter found data for this session.")
-        form = self.exporter_form
-        for name, settings in exporters.items():
-            box = QCheckBox(name, checked=True)
-            form.addRow(box)
-            fields = {}
-            for key, value in settings.items():
-                if key in STIMULUS or key == "batch_list":
-                    continue
-                if key == "selected_batch":
-                    field = QComboBox()
-                    field.addItems(settings["batch_list"])
-                    field.setCurrentText(value)
-                elif isinstance(value, bool):
-                    field = QCheckBox(checked=value)
-                else:
-                    field = QLineEdit(as_text(value))
-                form.addRow(key, field)
-                box.toggled.connect(lambda on, field=field: form.setRowVisible(field, on))
-                fields[key] = field
-            self.exporter_fields[name] = (box, fields)
-        self.update_controls()
+    def show_detected(self, exporters):
+        self.show_found(exporters, "" if exporters else "No exporter found data for this session.")
+
+    def exporter_settings(self):
+        """Settings of each exporter, as set in the panel (the sparse-noise shape and edges are the job's stimulus,
+        also used by mapping). No Suite2p run listed: the converter's default."""
+        return {"MpciExporter": {"selected_batch": self.batch.currentText() or None,
+                                 "mid_frame_times": self.mid_frame_times.isChecked()},
+                "SparseNoiseExporter": {"stimulus_values": {colour: spin.value()
+                                                            for colour, spin in self.stimulus_values.items()}},
+                "WheelExporter": {"encoder_counts_per_revolution": self.encoder_counts.value()}}
 
     # %% RF-mapper settings: the fields of the panel and the popups
     def map_settings(self):
@@ -723,10 +869,8 @@ class App(QMainWindow):
             QMessageBox.information(self, "Joint map", "No Suite2p run holding this session was found in the "
                                                        "processed data root.")
             return
-        mpci = self.exporter_fields.get("MpciExporter")  # batch: chosen before, else in the panel, else the default
-        selected = (self.joint["batch"] if self.joint else
-                    mpci[1]["selected_batch"].currentText() if mpci and "selected_batch" in mpci[1] else
-                    found["selected"])
+        # batch: chosen before, else in the panel, else the default
+        selected = self.joint["batch"] if self.joint else self.batch.currentText() or found["selected"]
         dialog = JointMapDialog(self, found["batches"], selected, self.session, self.converted,
                                 self.joint["sessions"] if self.joint else ())
         if not dialog.exec():
@@ -760,9 +904,7 @@ class App(QMainWindow):
         return {
             "paths": self.scanned, "session": self.session, "steps": steps,
             "stimulus": {key: field_value(key, field) for key, field in self.stimulus.items()},
-            "convert": {"exporters": {name: {key: field_value(key, field) for key, field in fields.items()}
-                                      for name, (box, fields) in self.exporter_fields.items() if box.isChecked()},
-                        "force_export": self.force_export.isChecked()},
+            "convert": {"exporters": self.exporter_settings(), "force_export": self.force_export.isChecked()},
             "map": self.map_settings(),
             "plot": plot_settings,
         }
@@ -774,7 +916,7 @@ class App(QMainWindow):
         if self.session is None:
             self.status.setText("<b>Select a session first.</b>")
             return
-        if "convert" in steps and not self.exporter_fields:
+        if "convert" in steps and not self.found:
             self.status.setText("<b>No exporters detected yet for this session.</b>")
             return
         path = self.session_path(self.session)
@@ -805,7 +947,7 @@ class App(QMainWindow):
 
     def on_force_export(self, on):
         """Export again on a converted session needs its exporters: detect them now."""
-        if on and self.session is not None and not self.exporter_fields:
+        if on and self.session is not None and self.found is None:
             self.detect()
         self.update_controls()
 
@@ -815,7 +957,7 @@ class App(QMainWindow):
         Convert to ONE once the exporters are detected, Map average RF once the session is converted; Save plots when
         a ROI of the run shown is selected."""
         idle = self.job is None
-        detected = idle and self.session is not None and bool(self.exporter_fields)
+        detected = idle and self.session is not None and bool(self.found)
         converted = idle and self.session_converted()
         sections = detected or converted
         self.step_boxes["convert"].setEnabled(sections)

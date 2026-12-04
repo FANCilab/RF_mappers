@@ -3,7 +3,7 @@
 Reads a job (JSON) from stdin: paths (raw, processed, one_root), session (subject, date YYYYMMDD, number), steps
 (["detect"], ["batches"], ["joint"], or any of "convert", "map" in that order, or ["plot"]: save the plots of a ROI)
 and the settings of each step. Joint sessions (job "joint": the Suite2p batch and the sessions; map settings
-joint_sessions) not yet in the ONE root are converted with the exporters and settings of the session selected: by
+joint_sessions) not yet in the ONE root are converted with the exporter settings of the session selected: by
 the "joint" step, when they are chosen, and again if needed before a joint map.
 Prints the output of the backends (OneConverter, mapAverageRF, single_session_plots); lines starting with "@@ "
 are events for the app, as JSON: start, progress, done (per step), detected (exporters of the session and their
@@ -101,27 +101,25 @@ def batches(job):
 
 
 def convert_joint(job):
-    """Convert the joint sessions not yet in the ONE root (no FOV), with the exporters and settings of the session
-    selected (those of the panel; for a converted session, as detected for it) and its Suite2p batch."""
-    chosen = job["convert"]["exporters"] or {
-        name: {key: value for key, value in settings.items() if key != "batch_list"}
-        for name, settings in exporter_settings(job).items()}
-    chosen = {name: {**settings, "selected_batch": job["joint"]["batch"]} if name == "MpciExporter" else settings
-              for name, settings in chosen.items()}
+    """Convert the joint sessions not yet in the ONE root (no FOV), with the exporter settings of the panel and the
+    Suite2p batch of the joint map."""
+    settings = {**job["convert"]["exporters"]}
+    settings["MpciExporter"] = {**settings.get("MpciExporter", {}), "selected_batch": job["joint"]["batch"]}
     for session in job["joint"]["sessions"]:
-        joint = {**job, "session": session, "convert": {"exporters": chosen, "force_export": False}}
+        joint = {**job, "session": session, "convert": {"exporters": settings, "force_export": False}}
         if not any(session_path(joint).glob("alf/FOV_??")):
             convert(joint)
 
 
 def convert(job):
+    """Export every exporter that finds data in the session, with the settings of the job: job["convert"]["exporters"]
+    ({exporter: {setting: value}}) and job["stimulus"] (sparse-noise shape and edges)."""
     session = job["session"]
     emit("start", step="convert", text=f"converting {session['subject']}/{session['date']}/{session['number']}")
     session = converter(job)
-    chosen = job["convert"]["exporters"]  # {exporter: {setting: value}}, ticked exporters only
-    session.exporters[:] = [e for e in session.exporters if type(e).__name__ in chosen]
+    settings = job["convert"]["exporters"]
     for exporter in session.exporters:
-        for key, value in {**chosen[type(exporter).__name__], **job["stimulus"]}.items():
+        for key, value in {**settings.get(type(exporter).__name__, {}), **job["stimulus"]}.items():
             if key in exporter.settings:
                 setattr(exporter, key, Path(value) if key == "selected_batch" and value else value)
     path = session_path(job)
