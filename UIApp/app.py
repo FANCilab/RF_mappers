@@ -4,8 +4,12 @@ Left side (connected): the raw, processed and ONE root folders; the raw sessions
 loaded as the tree is expanded; light green once converted) and, next to them, the RF runs of the
 session selected (the latest selected first; the run selected is highlighted); the session and its number of FOVs,
 and the steps with their settings: convert to ONE (stimulus, exporters detected for the session) and map average RF
-(main settings in the panel, all of them in a popup), or both with Run pipeline. Each run in the list has a
-Settings popup with the run's settings (meta.json): edited, they map the session again (Run again).
+(main settings in the panel, all of them in a popup), each with its own button. Joint map chooses, in a popup, other
+sessions of the same Suite2p run (same ROIs) to map together with the session: those not yet converted are converted
+then, with the session's exporter settings and batch, and their FOVs join the hemisphere choices; Map average RF then
+maps them all, the results, with the list of sessions, saved in the session selected only. Each run in the list
+(with its number of sessions) has a Settings popup with the run's settings (meta.json): edited, they map the session
+again (Run again).
 Steps run one job at a time in a separate process (worker.py), which Stop ends.
 Middle and right (viewer.py): the FOVs of the session selected and the RFs of the run selected; Save plots, under the
 ROI plots, writes the selected ROI's figures and the run's overlay figures (PNG and SVG) into a folder chosen in a
@@ -44,7 +48,6 @@ DEFAULT_PATHS = {"raw": "//10.233.25.135/FANCiNAS1/Data", "processed": "//10.233
                  "one_root": str(REPO / "MOsRoot")}
 PATH_LABELS = {"raw": "Raw data root", "processed": "Processed data root", "one_root": "ONE root"}
 WORKER = Path(__file__).parent / "worker.py"
-STEPS = ("convert", "map")  # Run pipeline; plots are saved on demand (Save plots)
 STIMULUS = {"sparse_noise_shape": (7, 27), "stimulus_edges_deg": (-135.0, 135.0, -40.0, 40.0)}  # conversion + mapping
 MAIN_MAP_SETTINGS = ("signal", "rf_time_limits", "n_shifts", "l1_enabled", "running_regressor")
 META_NAME = "_ss_averageRFRun.meta.json"
@@ -52,7 +55,7 @@ ROLE = Qt.UserRole
 CONVERTED_COLOR = QColor("#c8eec8")  # sessions converted into the ONE root, and their date and subject folders
 MAIN_BUTTON = ("QPushButton {background: #1f5fbf; color: white; font-weight: bold; font-size: 11pt; min-height: 40px;"
                " border-radius: 4px; padding: 0 14px;} QPushButton:hover {background: #2a6fd6;}"
-               " QPushButton:disabled {background: #c9c9c9; color: #7a7a7a;}")  # Run pipeline and Save plots
+               " QPushButton:disabled {background: #c9c9c9; color: #7a7a7a;}")  # Convert to ONE, Map average RF, Save plots
 
 
 def as_text(value):
@@ -131,8 +134,72 @@ class SettingsDialog(QDialog):
         return {key: field_value(key, field) for key, field in self.fields.items()}
 
 
+class JointMapDialog(QDialog):
+    """Popup of Joint map: a Suite2p run (batch) holding the session selected and, as checkboxes, its other sessions,
+    each marked converted or not; ticked: the sessions chosen before. values() gives the batch and the sessions ticked
+    ({subject, date, number}); none ticked: no joint map."""
+
+    def __init__(self, parent, batches, selected, session, converted, chosen=()):
+        super().__init__(parent)
+        self.setWindowTitle("Joint map")
+        self.batches, self.session, self.converted, self.chosen = batches, session, converted, list(chosen)
+        self.batch = QComboBox()
+        self.batch.addItems(list(batches))
+        if selected in batches:
+            self.batch.setCurrentText(selected)
+        self.batch.currentTextChanged.connect(self.fill)
+        self.boxes, self.list = [], QVBoxLayout()
+        intro = QLabel(f"Sessions mapped together with <b>{session_label(session)}</b> (same ROIs: from the same "
+                       "Suite2p run). Those not converted are converted to ONE now; then map them with Map average "
+                       "RF. Results and the list of sessions are saved in the session selected only.")
+        intro.setWordWrap(True)
+        buttons = QDialogButtonBox()
+        self.ok = buttons.addButton(QDialogButtonBox.Ok)
+        buttons.addButton(QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form = QFormLayout()
+        form.addRow("Suite2p run", self.batch)
+        layout = QVBoxLayout(self)
+        layout.addWidget(intro)
+        layout.addLayout(form)
+        layout.addLayout(self.list)
+        layout.addWidget(buttons)
+        self.fill()
+        self.resize(460, 220)
+
+    def fill(self):
+        """A checkbox per session of the batch, other than the session selected."""
+        for box in self.boxes:
+            self.list.removeWidget(box)
+            box.deleteLater()
+        self.boxes = []
+        for session in self.batches.get(self.batch.currentText(), []):
+            if session == self.session:
+                continue
+            key = (session["subject"], session["date"], session["number"])
+            box = QCheckBox(f"{session_label(session)}  ({'converted' if key in self.converted else 'not converted'})",
+                            checked=session in self.chosen)
+            box.setProperty("session", json.dumps(session))
+            self.list.addWidget(box)
+            self.boxes.append(box)
+        if not self.boxes:
+            label = QLabel("No other session in this Suite2p run.")
+            self.list.addWidget(label)
+            self.boxes.append(label)
+
+    def values(self):
+        return self.batch.currentText(), [json.loads(box.property("session")) for box in self.boxes
+                                          if isinstance(box, QCheckBox) and box.isChecked()]
+
+
 def iso_date(date):
     return f"{date[:4]}-{date[4:6]}-{date[6:]}"
+
+
+def session_label(session):
+    """subject/YYYY-MM-DD/NNN, as the session's folder in the ONE root (and in joint_sessions)."""
+    return f"{session['subject']}/{iso_date(session['date'])}/{session['number']:03d}"
 
 
 def subfolders(folder, pattern):
@@ -145,7 +212,10 @@ class App(QMainWindow):
         super().__init__()
         self.setWindowTitle("Average RF mapping")
         self.session = self.session_item = self.revision_selected = self.job = self.detector = None
+        self.batch_finder = self.joint = None  # joint: Suite2p batch and sessions chosen to map with the session selected
         self.detected = {}  # (paths, session) -> exporters and their settings
+        self.batches = {}  # (paths, session) -> Suite2p runs holding the session (event of the worker's batches step)
+        self.job_started = set()  # steps of the running job that have started (a joint map may also convert)
         self.exporter_fields = {}  # exporter -> (checkbox, {setting: field})
         self.viewer = Viewer()
         self.viewer.save_button.setStyleSheet(MAIN_BUTTON)
@@ -182,7 +252,7 @@ class App(QMainWindow):
         self.tree.itemExpanded.connect(self.on_expand)
         self.tree.currentItemChanged.connect(self.on_tree)
         self.run_list = QTreeWidget()  # RF runs (revisions) of the session selected
-        self.run_list.setHeaderLabels(["RF run", "Signal", "Good / sig. / curated", ""])  # 3: Settings
+        self.run_list.setHeaderLabels(["RF run", "Signal", "Sessions", "Good / sig. / curated", ""])  # 4: Settings
         self.run_list.setRootIsDecorated(False)
         self.run_list.setStyleSheet(  # the run shown: clearly highlighted, also when the list is not focused
             "QTreeWidget::item:selected, QTreeWidget::item:selected:!active "
@@ -237,11 +307,21 @@ class App(QMainWindow):
         self.fill_hemispheres()
         form.addRow(hemispheres)
         self.map_other = {k: tuple(v.tolist()) if isinstance(v, np.ndarray) else v  # set in the popup; arrays as
-                          for k, v in DEFAULT_SETTINGS.items() if k not in MAIN_MAP_SETTINGS}  # tuples, for the JSON job
+                          for k, v in DEFAULT_SETTINGS.items()                    # tuples, for the JSON job
+                          if k not in MAIN_MAP_SETTINGS and k != "joint_sessions"}  # that one: set by Joint map
         all_settings = QPushButton("All settings…")
         all_settings.clicked.connect(self.edit_map_settings)
-        form.addRow(all_settings)
+        self.joint_button = QPushButton("Joint map…")  # map with other sessions of the same Suite2p run
+        self.joint_button.clicked.connect(self.joint_map)
+        row = QHBoxLayout()
+        row.addWidget(all_settings)
+        row.addWidget(self.joint_button)
+        form.addRow(row)
+        self.joint_label = QLabel()  # the sessions chosen with Joint map
+        self.joint_label.setWordWrap(True)
+        form.addRow(self.joint_label)
         form.addRow(self.action_row("Map average RF", ["map"]))
+        self.show_joint()
 
         steps = QWidget()
         layout = QVBoxLayout(steps)
@@ -252,15 +332,10 @@ class App(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setWidget(steps)
 
-        # Bottom: Run pipeline and Stop, then the log
-        self.pipeline, self.stop = QPushButton("Run pipeline"), QPushButton("Stop")
-        self.pipeline.setStyleSheet(MAIN_BUTTON)
+        # Bottom: Stop, then the log
+        self.stop = QPushButton("Stop")
         self.stop.setMinimumHeight(40)
-        self.pipeline.clicked.connect(self.run_pipeline)
         self.stop.clicked.connect(lambda: self.job.kill())
-        run_row = QHBoxLayout()
-        run_row.addWidget(self.pipeline, 3)
-        run_row.addWidget(self.stop, 1)
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setMaximumBlockCount(5000)
         self.log.setMaximumHeight(110)
@@ -270,7 +345,7 @@ class App(QMainWindow):
         layout = QVBoxLayout(bottom)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(scroll)
-        layout.addLayout(run_row)
+        layout.addWidget(self.stop)
         layout.addWidget(self.log)
 
         split = QSplitter(Qt.Vertical)
@@ -283,6 +358,7 @@ class App(QMainWindow):
     def action_row(self, text, steps):
         """A step's button and its progress bar."""
         button, bar = QPushButton(text), QProgressBar(value=0)
+        button.setStyleSheet(MAIN_BUTTON)
         button.clicked.connect(lambda: self.run_steps(steps))
         self.bars[steps[0]], self.step_buttons[steps[0]] = bar, button
         row = QWidget()
@@ -391,17 +467,22 @@ class App(QMainWindow):
                       self.session_path(self.session).glob("alf/FOV_??/mpciROIs.mpciROITypes.npy")) if runs else 0
         for revision, metas in runs.items():
             signal = metas[0]["settings"]["signal"]
+            joint = metas[0]["settings"].get("joint_sessions", [])  # joint map: the other sessions fitted
             good, significant = (sum(meta["counts"][k] for meta in metas) for k in ("good", "significant"))
-            item = QTreeWidgetItem(self.run_list, [f"#{revision}#", signal, f"{good} / {significant} / {curated}"])
+            item = QTreeWidgetItem(self.run_list, [f"#{revision}#", signal, str(1 + len(joint)),
+                                                   f"{good} / {significant} / {curated}"])
             item.setData(0, ROLE, revision)
+            item.setTextAlignment(2, Qt.AlignCenter)
+            if joint:
+                item.setToolTip(2, "Fitted with " + ", ".join(joint))
             button = QPushButton("Settings")
             button.setEnabled(self.job is None)
             button.clicked.connect(lambda _, revision=revision: self.show_run_settings(revision))
-            self.run_list.setItemWidget(item, 3, button)
+            self.run_list.setItemWidget(item, 4, button)
             if revision == select:
                 self.run_list.setCurrentItem(item)
                 self.revision_selected = revision
-        for column in range(3):
+        for column in range(4):
             self.run_list.resizeColumnToContents(column)
         self.run_list.blockSignals(False)
 
@@ -446,6 +527,8 @@ class App(QMainWindow):
         self.update_controls()
         self.update_viewer()
         if changed:
+            self.joint = None  # joint sessions are chosen per session
+            self.show_joint()
             self.hemispheres = {}  # new session: all FOVs left
             self.fill_hemispheres()
             self.force_export.setChecked(False)  # never carried over to another session
@@ -538,14 +621,24 @@ class App(QMainWindow):
                 "right_hemisphere_fovs": [fov for fov, box in self.hemispheres.items() if box.isChecked()]}
 
     def fill_hemispheres(self):
-        """A right-hemisphere checkbox per FOV of the session selected (unticked: left); kept for FOVs listed before."""
+        """A right-hemisphere checkbox per FOV of the session selected and of its joint sessions (unticked: left); kept
+        for FOVs listed before. A FOV is one imaging plane in all the sessions of a joint map (same ROIs), so it has
+        one checkbox, which names the sessions having it when some do not."""
         before = {fov: box.isChecked() for fov, box in self.hemispheres.items()}
         while self.hemisphere_form.rowCount():
             self.hemisphere_form.removeRow(0)
-        fovs = sorted(p.name for p in self.session_path(self.session).glob("alf/FOV_??")) if self.session else []
+        sessions = ([self.session] + (self.joint["sessions"] if self.joint else [])) if self.session else []
+        having = {}  # FOV -> sessions that have it
+        for session in sessions:
+            for path in self.session_path(session).glob("alf/FOV_??"):
+                having.setdefault(path.name, []).append(session_label(session))
+        fovs = sorted(having)
         self.hemispheres = {}
         for fov in fovs:
-            box = self.hemispheres[fov] = QCheckBox(f"{fov} in the right hemisphere", checked=before.get(fov, False))
+            text = f"{fov} in the right hemisphere"
+            if len(having[fov]) < len(sessions):
+                text += f" (only in {', '.join(having[fov])})"
+            box = self.hemispheres[fov] = QCheckBox(text, checked=before.get(fov, False))
             self.hemisphere_form.addRow(box)
         if not fovs:
             self.hemisphere_form.addRow(QLabel("FOV hemispheres: listed once the session is converted."))
@@ -553,7 +646,8 @@ class App(QMainWindow):
     def edit_map_settings(self):
         """Popup with all RF-mapper settings; OK sets the panel fields and keeps the others."""
         settings = self.map_settings()
-        dialog = SettingsDialog(self, "RF-mapper settings", {key: settings[key] for key in DEFAULT_SETTINGS}, "OK")
+        dialog = SettingsDialog(self, "RF-mapper settings",
+                                {key: settings[key] for key in DEFAULT_SETTINGS if key != "joint_sessions"}, "OK")
         if not dialog.exec():
             return
         values = dialog.values()
@@ -578,11 +672,71 @@ class App(QMainWindow):
         stimulus = {"sparse_noise_shape": (shape["rows"], shape["columns"]),
                     "stimulus_edges_deg": tuple(edges[k] for k in ("left", "right", "bottom", "top"))}
         dialog = SettingsDialog(self, f"Settings of run #{revision}#", {**stimulus, **settings, "force": False},
-                                "Run again", fixed=tuple(stimulus))  # the stimulus is that of the conversion
-        if dialog.exec():
+                                "Run again", fixed=(*stimulus, "joint_sessions"))  # stimulus: that of the conversion;
+        if dialog.exec():                                                       # joint sessions: those of the run
             values = dialog.values()
+            if "joint_sessions" in settings:
+                values["joint_sessions"] = settings["joint_sessions"]  # the list itself, not the text of its field
             self.run_steps(["map"], map_settings={k: v for k, v in values.items() if k not in stimulus},
                            stimulus={k: values[k] for k in stimulus})
+
+    def show_joint(self):
+        """The sessions chosen with Joint map, under its button; Map average RF maps them with the session selected."""
+        sessions = self.joint["sessions"] if self.joint else []
+        self.joint_label.setText(f"Joint map with: {', '.join(session_label(s) for s in sessions)}" if sessions
+                                 else "Joint map: none (this session only)")
+        self.step_buttons["map"].setText(f"Map average RF ({1 + len(sessions)} sessions)" if sessions
+                                         else "Map average RF")
+
+    def joint_map(self):
+        """Joint map: the Suite2p runs holding the session selected (found by the worker, once per session), then the
+        popup to choose the sessions mapped with it."""
+        key = json.dumps([self.scanned, self.session])
+        if key in self.batches:
+            self.choose_joint_sessions(self.batches[key])
+            return
+        self.joint_button.setText("Finding Suite2p runs…")
+        self.joint_button.setEnabled(False)
+
+        def on_event(event):
+            if event["event"] == "batches":
+                self.batches[key] = event
+            elif event["event"] == "error":
+                self.log.appendPlainText(f"ERROR (Joint map): {event['message']}")
+
+        def on_finished(*_):
+            self.batch_finder = None
+            self.joint_button.setText("Joint map…")
+            self.update_controls()
+            if key in self.batches and json.dumps([self.scanned, self.session]) == key:
+                self.choose_joint_sessions(self.batches[key])
+
+        self.batch_finder = self.start_worker({"paths": self.scanned, "session": self.session, "steps": ["batches"]},
+                                              on_event)
+        self.batch_finder.finished.connect(on_finished)
+
+    def choose_joint_sessions(self, found):
+        """Popup with the sessions of a Suite2p run of the session selected. OK keeps those ticked as the joint
+        sessions (Map average RF maps them with the session selected), adds their FOVs to the hemisphere choices,
+        and converts those not converted yet, with the session's exporter settings and that Suite2p run."""
+        if not found["batches"]:
+            QMessageBox.information(self, "Joint map", "No Suite2p run holding this session was found in the "
+                                                       "processed data root.")
+            return
+        mpci = self.exporter_fields.get("MpciExporter")  # batch: chosen before, else in the panel, else the default
+        selected = (self.joint["batch"] if self.joint else
+                    mpci[1]["selected_batch"].currentText() if mpci and "selected_batch" in mpci[1] else
+                    found["selected"])
+        dialog = JointMapDialog(self, found["batches"], selected, self.session, self.converted,
+                                self.joint["sessions"] if self.joint else ())
+        if not dialog.exec():
+            return
+        batch, sessions = dialog.values()
+        self.joint = {"batch": batch, "sessions": sessions} if sessions else None
+        self.show_joint()
+        self.fill_hemispheres()
+        if any((s["subject"], s["date"], s["number"]) not in self.converted for s in sessions):
+            self.run_steps(["joint"])  # convert them now; their FOVs are listed when it ends
 
     def save_plots(self):
         """Save plots (button under the ROI plots): the figures of the ROI selected and the overlay figures of the
@@ -615,7 +769,8 @@ class App(QMainWindow):
 
     def run_steps(self, steps, map_settings=None, stimulus=None, plot=None):
         """Run steps on the session selected; map_settings and stimulus replace those of the panel (Run again);
-        plot: output_dir, fov and roi of Save plots."""
+        plot: output_dir, fov and roi of Save plots. With joint sessions chosen (Joint map), "joint" converts those
+        not converted (the Convert to ONE bar shows it) and "map" maps them with the session (panel settings)."""
         if self.session is None:
             self.status.setText("<b>Select a session first.</b>")
             return
@@ -633,6 +788,10 @@ class App(QMainWindow):
         job = self.job_settings(steps)
         job["map"], job["stimulus"] = map_settings or job["map"], stimulus or job["stimulus"]
         job["plot"].update(plot or {})
+        if self.joint and map_settings is None:  # Run again maps the sessions of its run, given in map_settings
+            job["joint"] = self.joint
+            job["map"]["joint_sessions"] = [session_label(s) for s in self.joint["sessions"]]
+        self.job_started = set()
         for step in steps:
             if step in self.bars:  # Save plots has no bar
                 self.bars[step].setRange(0, 1)
@@ -650,15 +809,11 @@ class App(QMainWindow):
             self.detect()
         self.update_controls()
 
-    def run_pipeline(self):
-        """Convert and map; a session already converted is only mapped, unless Export again is ticked."""
-        self.run_steps(["map"] if self.session_converted() and not self.force_export.isChecked() else list(STEPS))
-
     def update_controls(self):
         """Grey out what cannot run. While a step runs: everything. The converter and the mapper sections together:
         enabled once the exporters are detected (session not converted) or for a converted session; their buttons:
-        Convert to ONE once the exporters are detected, Map average RF once the session is converted. Run pipeline
-        when it can convert (or only map a converted session); Save plots when a ROI of the run shown is selected."""
+        Convert to ONE once the exporters are detected, Map average RF once the session is converted; Save plots when
+        a ROI of the run shown is selected."""
         idle = self.job is None
         detected = idle and self.session is not None and bool(self.exporter_fields)
         converted = idle and self.session_converted()
@@ -667,18 +822,18 @@ class App(QMainWindow):
         self.step_boxes["map"].setEnabled(sections)
         self.step_buttons["convert"].setEnabled(detected)
         self.step_buttons["map"].setEnabled(converted)
+        self.joint_button.setEnabled(converted and self.batch_finder is None and self.session is not None)
         saving = not idle and self.job_steps == ["plot"]
         self.viewer.save_button.setText("Saving plots…" if saving else "Save plots…")
         self.viewer.save_button.setEnabled(converted and self.revision_selected is not None
                                            and self.viewer.selected_in_run() is not None)
-        self.pipeline.setEnabled(detected or (converted and not self.force_export.isChecked()))
         self.stop.setEnabled(not idle)
         for button in self.run_buttons():
             button.setEnabled(idle)
 
     def run_buttons(self):
         """The Settings buttons of the run list."""
-        return [self.run_list.itemWidget(self.run_list.topLevelItem(i), 3)
+        return [self.run_list.itemWidget(self.run_list.topLevelItem(i), 4)
                 for i in range(self.run_list.topLevelItemCount())]
 
     def on_job_event(self, event):
@@ -688,6 +843,7 @@ class App(QMainWindow):
         if bar is None:  # Save plots: no bar, its output is in the log
             return
         if event["event"] == "start":
+            self.job_started.add(event["step"])
             bar.setRange(0, 0)  # busy
             bar.setFormat(event["text"])
         elif event["event"] == "progress":  # total 0: a stage without counts (loading, saving): busy
@@ -708,7 +864,7 @@ class App(QMainWindow):
     def on_job_finished(self, exit_code, exit_status):
         stopped = exit_status == QProcess.CrashExit
         self.log.appendPlainText("=== stopped" if stopped else f"=== finished (exit code {exit_code})")
-        for step in self.job_steps:
+        for step in set(self.job_steps) | self.job_started:  # a joint map may also have converted
             bar = self.bars.get(step)
             if bar is not None and (bar.maximum() == 0 or bar.value() < bar.maximum()):  # busy or unfinished
                 bar.setRange(0, 1)
@@ -755,7 +911,7 @@ class App(QMainWindow):
         return process
 
     def closeEvent(self, event):
-        for process in (self.job, self.detector):
+        for process in (self.job, self.detector, self.batch_finder):
             if process is not None:
                 process.kill()
                 process.waitForFinished(2000)

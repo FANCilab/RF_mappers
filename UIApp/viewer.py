@@ -5,9 +5,12 @@ their ROI masks, filtered (all, curated, significant, good): significant RFs col
 with "Azimuth only" / "Elevation only" by the azimuth or elevation of the RF centre (colour bar pinned in the view),
 other ROIs gray. A click on either view selects a ROI.
 Right, on the stimulus screen (azimuth > 0 contralateral: right-hemisphere FOVs mirrored, as in the saved plots):
-the selected ROI's RF, its stRF (RF over delays, one trace per stimulus square, as the saved stRF figures), the
-Gaussian coverage and the RF centres of the filtered ROIs;
-then the selected ROI's trace as fit and the model prediction, rebuilt once per FOV and run in a thread.
+the selected ROI's RF, its stRF (RF over delays, one trace per stimulus square, as the saved stRF figures; also for a
+fitted ROI without a significant RF, then without Gaussian), the Gaussian coverage and the RF centres of the filtered
+ROIs, with an azimuth and an elevation band setting the range the ROI colours span (narrowed, RF centres crowded in
+one area get more distinct colours);
+then the selected ROI's trace as fit and the model prediction, rebuilt once per FOV and run in a thread (a joint map:
+its sessions one after another, each start marked).
 Data are read with ONE through single_session_plots (load_fov_image, load_runs, chosen_rf, strf_traces,
 model_traces).
 """
@@ -36,6 +39,22 @@ BACKGROUND = (225, 225, 225, 255)  # ROIs hidden by the filter: shown faintly, n
 FILTERS = ("All ROIs", "Curated", "Significant", "Good")
 RF_COLORS = pg.ColorMap(np.linspace(0, 1, 256), (RF_MAP_COLORS(np.linspace(0, 1, 256)) * 255).astype(np.uint8))
 SCREEN_TITLES = ("RF", "stRF (RF over delays, one trace per square)", "Gaussian coverage", "RF centres")
+
+
+def subfield_and_delay(maps, n, thresh_subfield):
+    """Subfield (0 ON, 1 OFF, 2 ON+OFF), its signs and the optimal delay of neuron n, chosen by the rules the mapper
+    uses for significant RFs (mapAverageRF steps 7-8), which saves them only for those: to show the estimated RF of a
+    neuron without a significant one."""
+    rf = maps[n].copy()  # [cols x rows x delays x ON/OFF]
+    rf[..., 1] *= -1  # OFF flipped: positive = driven by black
+    mean_rf = rf.mean(2)
+    peaks = [mean_rf[..., s].flat[np.nanargmax(np.abs(mean_rf[..., s]))] for s in range(2)]
+    signs = np.sign(peaks)
+    combined = (mean_rf[..., 0] * signs[0] + mean_rf[..., 1] * signs[1]) / 2
+    strengths = [abs(peaks[0]), abs(peaks[1]), np.nanmax(combined)]
+    subfield = 2 if strengths[2] > thresh_subfield * max(strengths) else int(np.argmax(strengths))
+    chosen = rf[..., subfield] * signs[subfield] if subfield < 2 else (rf[..., 0] * signs[0] + rf[..., 1] * signs[1]) / 2
+    return subfield, signs, int(np.argmax(np.nanmax(chosen, axis=(0, 1))))
 
 
 class ColorBar(QWidget):
@@ -197,6 +216,15 @@ class Viewer(QObject):
                                                   brush=pg.mkBrush(0, 0, 0, 0))
         for item in (self.other_centres, self.good_centres, self.selected_centre):
             self.screen_plots[3].addItem(item)
+        # Colour range of the ROIs: an azimuth and an elevation band, dragged by their edges (or moved whole); RF
+        # centres crowded in one area get more distinct colours when the bands are narrowed around them
+        band = {"brush": pg.mkBrush(0, 0, 0, 0), "hoverBrush": pg.mkBrush(0, 0, 0, 25), "pen": pg.mkPen("k", width=2),
+                "hoverPen": pg.mkPen("k", width=3)}
+        self.azimuth_crop = pg.LinearRegionItem(orientation="vertical", **band)
+        self.elevation_crop = pg.LinearRegionItem(orientation="horizontal", **band)
+        for crop in (self.azimuth_crop, self.elevation_crop):
+            crop.sigRegionChangeFinished.connect(self.on_crop)
+            self.screen_plots[3].addItem(crop)
 
         self.trace_plot = plots.addPlot(row=len(SCREEN_TITLES), col=0, title="Predicted trace")  # drag and zoom
         self.trace_plot.setLabel("left", "z-scored")
@@ -204,6 +232,7 @@ class Viewer(QObject):
         self.trace_plot.addLegend(offset=(-5, 5))
         self.actual_trace = self.trace_plot.plot(pen=pg.mkPen((150, 150, 150), width=0.8), name="trace (as fit)")
         self.predicted_trace = self.trace_plot.plot(pen=pg.mkPen((0, 150, 60), width=1.2), name="model prediction")
+        self.session_lines = []  # joint map: start of each session on the trace
 
         self.save_button = QPushButton("Save plots…")  # the app saves the ROI's and the overlay figures
 
@@ -226,6 +255,8 @@ class Viewer(QObject):
         self.session_path = session_path
         if other_session:
             self.selected, self.traces = None, {}
+        elif reload:  # traces that could not be rebuilt are tried again (e.g. a joint session converted since)
+            self.traces = {key: result for key, result in self.traces.items() if not isinstance(result, str)}
         if other_session or reload:
             self.fovs = self.load_fovs()
             for box in self.fov_boxes.values():
@@ -267,7 +298,8 @@ class Viewer(QObject):
 
     def load_runs(self, runs):
         """Per ROI of each FOV: its neuron in the run (-1: not fitted), significant, good, Gaussian and colour; the
-        screen spans the kept area of every FOV, and the RF-centre colours span the screen."""
+        screen spans the kept area of every FOV, and the ROI colours span the bands of the RF centres plot (reset to
+        the whole screen when the screen changes)."""
         self.runs = {}
         for run in runs:
             n_rois = len(self.fovs[run["fov"]]["curated"])
@@ -277,17 +309,36 @@ class Viewer(QObject):
             significant[run["rf"]["mpciROIs"]], good[run["rf"]["mpciROIs"]] = run["significant"], run["good"]
             self.runs[run["fov"]] = {**run, "neuron": neuron, "roi_significant": significant, "roi_good": good,
                                      "roi_gauss": run["gauss"][neuron]}  # rows of ROIs not fitted are meaningless
+        for crop in (self.azimuth_crop, self.elevation_crop):
+            crop.setVisible(bool(self.runs))
         if not self.runs:
             self.coverage.clear()
             self.centre_map.clear()
             return
         edges = np.array([run["edges"] for run in self.runs.values()])
-        self.edges = left, right, bottom, top = edges[:, 0].min(), edges[:, 1].max(), edges[:, 2].min(), edges[:, 3].max()
-        self.screen_rect = QRectF(left, bottom, right - left, top - bottom)
-        colormap = ColorMap2DBremm(range_x=(float(left), float(right)), range_y=(float(bottom), float(top)))
+        new_edges = left, right, bottom, top = (float(edges[:, 0].min()), float(edges[:, 1].max()),
+                                                float(edges[:, 2].min()), float(edges[:, 3].max()))
+        if new_edges != getattr(self, "edges", None):  # another screen: colours span all of it again
+            self.edges = new_edges
+            self.screen_rect = QRectF(left, bottom, right - left, top - bottom)
+            for crop, low, high in ((self.azimuth_crop, left, right), (self.elevation_crop, bottom, top)):
+                crop.blockSignals(True)
+                crop.setBounds((low, high))
+                crop.setRegion((low, high))
+                crop.blockSignals(False)
+            for plot in self.screen_plots:
+                plot.setRange(xRange=(left, right), yRange=(bottom, top), padding=0)
+        self.color_runs()
+
+    def color_runs(self):
+        """ROI colours of each run per mode, across the colour range set by the bands of the RF centres plot (all the
+        screen by default; RF centres outside take the colour of its edge): RF centre on the 2D colour map (drawn in
+        the RF centres plot over that range), or its azimuth or elevation on POSITION_COLORS, as the saved
+        rfAzimuthOverlay / rfElevationOverlay."""
+        self.color_limits = left, right, bottom, top = (*map(float, self.azimuth_crop.getRegion()),
+                                                        *map(float, self.elevation_crop.getRegion()))
+        colormap = ColorMap2DBremm(range_x=(left, right), range_y=(bottom, top))
         for run in self.runs.values():
-            # ROI colours per mode: RF centre on the 2D colour map; RF centre azimuth or elevation on POSITION_COLORS
-            # across the screen, as the saved rfAzimuthOverlay / rfElevationOverlay
             run["colors"] = colors = {mode: np.tile(np.array(GRAY, np.uint8), (len(run["neuron"]), 1))
                                       for mode in ("centre", "azimuth", "elevation")}
             rois = np.flatnonzero(run["roi_significant"])
@@ -296,10 +347,19 @@ class Viewer(QObject):
                 colors["centre"][roi, :3] = colormap(np.clip(x, left, right), np.clip(y, bottom, top))
             for mode, value, low, high in (("azimuth", x0, left, right), ("elevation", y0, bottom, top)):
                 colors[mode][rois] = (POSITION_COLORS(np.clip((value - low) / (high - low), 0, 1)) * 255).astype(np.uint8)
-        for plot in self.screen_plots:
-            plot.setRange(xRange=(left, right), yRange=(bottom, top), padding=0)
         self.centre_map.setImage(colormap.get_cmap_data().transpose(1, 0, 2).astype(np.uint8), levels=(0, 255))
-        self.centre_map.setRect(self.screen_rect)
+        self.centre_map.setRect(QRectF(left, bottom, right - left, top - bottom))
+        cropped = self.color_limits != self.edges
+        self.screen_plots[3].setTitle("RF centres" + (f" (colours: azimuth {left:.0f} to {right:.0f}, elevation "
+                                                      f"{bottom:.0f} to {top:.0f} deg)" if cropped else ""))
+
+    def on_crop(self):
+        """A band of the RF centres plot moved: ROI colours across the new range."""
+        if not self.runs:
+            return
+        self.color_runs()
+        if self.shown_fovs:
+            self.update_colors()
 
     def default_roi(self):
         """The good RF (else the significant RF) with the highest peak/noise; else nothing."""
@@ -329,7 +389,13 @@ class Viewer(QObject):
         self.fov_labels = []
         for item in (*self.roi_items(), self.other_centres, self.good_centres):
             item.setData([], [])
+        self.clear_session_lines()
         self.roi_info.setText("")
+
+    def clear_session_lines(self):
+        for line in self.session_lines:
+            self.trace_plot.removeItem(line)
+        self.session_lines = []
 
     # %% Middle: mean images and ROI masks of the FOVs ticked
     def on_fov_box(self, box):
@@ -389,7 +455,7 @@ class Viewer(QObject):
         if self.color_mode == "centre" or not self.runs:
             self.color_bar.hide()
         else:
-            left, right, bottom, top = self.edges
+            left, right, bottom, top = self.color_limits  # the colour range of the RF centres plot's bands
             limits = (left, right) if self.color_mode == "azimuth" else (bottom, top)
             self.color_bar.set(POSITION_COLORS, limits, f"RF {self.color_mode} (deg)")
         self.apply_filter()
@@ -485,6 +551,7 @@ class Viewer(QObject):
         self.rf_image.clear()
         for item in self.roi_items():
             item.setData([], [])
+        self.clear_session_lines()
         self.trace_plot.setTitle("Predicted trace")
         self.screen_plots[0].setTitle(SCREEN_TITLES[0])
         if self.selected is None:
@@ -497,14 +564,15 @@ class Viewer(QObject):
         if run is None or n < 0:
             self.roi_info.setText(f"{name} ({'no RF run' if run is None else 'not fitted'})")
             return
-        rf = run["rf"]
-        kind = "good RF" if run["good"][n] else "significant RF" if run["significant"][n] else "not significant"
+        rf, significant = run["rf"], run["significant"][n]
+        kind = "good RF" if run["good"][n] else "significant RF" if significant else "not significant"
         self.roi_info.setText(f"{name} ({kind})")
         self.show_traces(fov, n)
-        if not run["significant"][n]:
-            self.screen_plots[0].setTitle(f"RF not significant: EV {rf['explainedVariance'][n]:.3f}, "
-                                          f"p {rf['pValues'][n]:.3f}")
-            return
+        if not significant:  # its estimated RF, without Gaussian; subfield and delay chosen here
+            subfield, signs, delay = subfield_and_delay(run["maps"], n, run["settings"]["thresh_subfield"])
+            rf = {**rf, "bestSubfields": rf["bestSubfields"].copy(), "subfieldSigns": rf["subfieldSigns"].copy(),
+                  "optimalDelays": rf["optimalDelays"].copy()}
+            rf["bestSubfields"][n], rf["subfieldSigns"][n], rf["optimalDelays"][n] = subfield, signs, delay
 
         delay = rf["optimalDelays"][n]
         frame = np.nan_to_num(chosen_rf(rf, run["maps"], n)[:, :, delay]).T  # [rows x cols], row 0 at the bottom
@@ -512,36 +580,46 @@ class Viewer(QObject):
         left, right, bottom, top = run["edges"]  # the FOV's kept area, mirrored for the right hemisphere
         self.rf_image.setImage(frame, levels=(-peak, peak))
         self.rf_image.setRect(QRectF(left, bottom, right - left, top - bottom))
-        _, x0, sx, y0, sy, rotation = run["gauss"][n]
-        t = np.linspace(0, 2 * np.pi, 100)
-        u, v = 2 * sx * np.cos(t), 2 * sy * np.sin(t)
-        self.rf_ellipse.setData(x0 + u * np.cos(rotation) - v * np.sin(rotation),
-                                y0 + u * np.sin(rotation) + v * np.cos(rotation))
-        self.selected_centre.setData([x0], [y0])
+        if significant:  # Gaussian fitted only to significant RFs
+            _, x0, sx, y0, sy, rotation = run["gauss"][n]
+            t = np.linspace(0, 2 * np.pi, 100)
+            u, v = 2 * sx * np.cos(t), 2 * sy * np.sin(t)
+            self.rf_ellipse.setData(x0 + u * np.cos(rotation) - v * np.sin(rotation),
+                                    y0 + u * np.sin(rotation) + v * np.cos(rotation))
+            self.selected_centre.setData([x0], [y0])
 
-        # stRF over the whole screen, as the saved figure (single_session_plots.plot_strf)
+        # stRF over the whole screen, as the saved figure (single_session_plots.plot_strf); without a Gaussian every
+        # trace is thin
         layout = strf_traces(rf, run["maps"], run["gauss"], run["edges"], run["meta"]["rfDelays"], n)
         for item, inside in ((self.strf_thin, False), (self.strf_thick, True)):
             traces = [(x, y) for x, y, square_inside in layout["traces"] if square_inside == inside]
             if traces:  # one item per thickness: traces joined, NaN between them
                 item.setData(np.concatenate([np.append(x, np.nan) for x, _ in traces]),
                              np.concatenate([np.append(y, np.nan) for _, y in traces]))
-        self.strf_ellipse.setData(*layout["ellipse"])
-        self.screen_plots[0].setTitle(f"RF: {SUBFIELD_NAMES[rf['bestSubfields'][n]]}, delay "
-                                      f"{run['meta']['rfDelays'][delay]:.3f} s, EV {rf['explainedVariance'][n]:.3f}, "
-                                      f"peak/noise {rf['peakToNoise'][n]:.2f}")
+        if significant:
+            self.strf_ellipse.setData(*layout["ellipse"])
+        details = (f"{SUBFIELD_NAMES[rf['bestSubfields'][n]]}, delay {run['meta']['rfDelays'][delay]:.3f} s, "
+                   f"EV {rf['explainedVariance'][n]:.3f}")
+        self.screen_plots[0].setTitle(f"RF: {details}, peak/noise {rf['peakToNoise'][n]:.2f}" if significant else
+                                      f"RF not significant: {details}, p {rf['pValues'][n]:.3f}")
 
     def show_traces(self, fov, n):
         """Trace as fit and prediction of neuron n; rebuilt in a thread the first time for the FOV's run."""
         run = self.runs[fov]
         key = (str(self.session_path), fov, run["revision"])
         result = self.traces.get(key)
-        if isinstance(result, str):
-            self.trace_plot.setTitle(f"Predicted trace: could not rebuild the traces ({result})")
+        if isinstance(result, str):  # short: a long title would widen the plots column
+            self.trace_plot.setTitle(f"Predicted trace: could not rebuild the traces ({result.split(':')[0]})")
         elif result is not None:
-            times, actual, predicted = result
+            times, actual, predicted, starts = result
             self.actual_trace.setData(times, actual[:, n])
             self.predicted_trace.setData(times, predicted[:, n])
+            if len(starts) > 1:  # joint map: each session's start marked with its name
+                for start, name in zip(starts, run["meta"]["inputs"]["sessions"]):
+                    line = pg.InfiniteLine(start, pen=pg.mkPen("k", width=1, style=Qt.DashLine), label=name,
+                                           labelOpts={"position": 0.95, "color": "k", "anchors": [(0, 0), (0, 0)]})
+                    self.trace_plot.addItem(line)
+                    self.session_lines.append(line)
         else:
             self.trace_plot.setTitle("Predicted trace: rebuilding the traces of this FOV and run…")
             if key not in self.computing:
@@ -552,8 +630,8 @@ class Viewer(QObject):
         """In a thread, with its own ONE instance: model_traces of the FOV's run (float32 to save memory)."""
         try:
             one = One(one_root, mode="local")
-            times, actual, predicted, _ = model_traces(one, key[0], key[1], run["rf"], run["meta"])
-            result = (times, actual.astype(np.float32), predicted.astype(np.float32))
+            times, actual, predicted, _, starts = model_traces(one, key[0], key[1], run["rf"], run["meta"])
+            result = (times, actual.astype(np.float32), predicted.astype(np.float32), starts)
         except Exception as error:
             result = f"{type(error).__name__}: {error}"
         self.traces_ready.emit((key, result))

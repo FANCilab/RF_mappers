@@ -47,6 +47,9 @@ DEFAULT_SETTINGS = {
     "min_ev": 0.01,                     # step 6: minimum cross-validated explained variance
     "thresh_subfield": 0.7,             # step 7: ON+OFF chosen if its peak reaches this fraction
     "min_peak_to_noise": 7.7,           # step 9: "good RF" threshold
+    "joint_sessions": [],               # other sessions fitted together with this one, as subject/date/number in the
+                                        # same ONE root, e.g. ["SC001/2026-11-18/002"]; they need the same ROIs (one
+                                        # Suite2p run over all of them); results are saved in this session only
     "force": False,                     # rerun a FOV even if results with the same settings are saved
 }
 
@@ -66,6 +69,10 @@ def map_average_rf(one, session_path, settings):
     significance is then judged on the stimulus part of the model only.
     settings["l1_enabled"] adds an L1 penalty (settings["l1_lambdas"], chosen by cross-validation
     together with the ridge penalties) and fits with FISTA (PyProximal) instead of least squares.
+    settings["joint_sessions"] fits other sessions together with this one (joint map): each session's stimulus,
+    running speed and traces are prepared on their own (steps 1-2, z-scored per session), then their samples are
+    stacked and fitted as one recording (steps 3-9 unchanged; the shift test shifts the stacked traces). The
+    sessions must have the same FOVs and ROIs (mpciROITypes and stackPos), as when converted from one Suite2p run.
 
     Results are saved next to the session data as the ALF object _ss_averageRF in
     alf/FOV_XX/average_rf/#<date>[a, b, ...]#/: one row per fitted neuron
@@ -109,52 +116,62 @@ def map_average_rf(one, session_path, settings):
 
     session_path = ALFPath(session_path)
     meta_name = to_alf("averageRFRun", "meta", "json", namespace="ss")
+    # This session, then the sessions fitted with it; results are saved in this session only.
+    sessions = [session_path] + [ALFPath(one.cache_dir) / s for s in settings["joint_sessions"]]
 
-    # Settings as saved in meta.json (JSON round trip, so they compare equal to a loaded file); force is not saved.
+    # Settings as saved in meta.json (JSON round trip, so they compare equal to a loaded file); force is not saved,
+    # nor joint_sessions when empty (so single-session runs compare equal to those saved before it existed).
     saved_settings = json.loads(json.dumps({
         **{k: np.asarray(v).tolist() if isinstance(v, (tuple, np.ndarray)) else v
-           for k, v in settings.items() if k != "force"},
+           for k, v in settings.items() if k != "force" and not (k == "joint_sessions" and not v)},
         "sparse_noise_shape": {"rows": n_rows, "columns": n_cols},
         "stimulus_edges_deg": dict(zip(("left", "right", "bottom", "top"), edges.tolist())),
     }))
 
-    # %% Stimulus
+    # %% Stimulus of each session
     # Raw int8 bytes are [frame, col, row] in C order; -128 gray, -1 black, 0 white.
     # Column 0 is the left edge of the screen, row 0 its bottom.
-    t_stim = one.load_dataset(session_path, "_ibl_passiveRFM.times.npy", collection="alf")
-    raw_path = one.load_dataset(session_path, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data")
-    frames = np.fromfile(raw_path, dtype=np.int8).reshape(len(t_stim), n_cols, n_rows)
-    frames = np.select([frames == -1, frames == 0], [-1.0, 1.0], 0.0)  # [frame x cols x rows]
+    t_stims, all_frames = [], []
+    for s in sessions:
+        t_stim = one.load_dataset(s, "_ibl_passiveRFM.times.npy", collection="alf")
+        raw_path = one.load_dataset(s, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data")
+        frames = np.fromfile(raw_path, dtype=np.int8).reshape(len(t_stim), n_cols, n_rows)
+        t_stims.append(t_stim)
+        all_frames.append(np.select([frames == -1, frames == 0], [-1.0, 1.0], 0.0))  # [frame x cols x rows]
     col_edges = np.linspace(edges[0], edges[1], n_cols + 1)  # azimuth borders of the stimulus columns
     row_edges = np.linspace(edges[2], edges[3], n_rows + 1)  # elevation borders of the stimulus rows
     col_centres = (col_edges[:-1] + col_edges[1:]) / 2
     row_centres = (row_edges[:-1] + row_edges[1:]) / 2
 
-    # RF delays in stimulus frames
-    frame_dt = np.median(np.diff(t_stim))
+    # RF delays in stimulus frames (of this session; the same for the joint sessions)
+    frame_dt = np.median(np.diff(t_stims[0]))
     rf_bins = np.arange(floor(rf_time_limits[0] / frame_dt), ceil(rf_time_limits[1] / frame_dt) + 1)
     t_rf = rf_bins * frame_dt
 
-    # %% Step 1a. Stimulus design [time x (delays * pixels)], shared by all FOVs; each FOV keeps its cropped pixels
-    toeplitz, t_toeplitz = make_stim_toeplitz(frames, t_stim, rf_bins)
+    # %% Step 1a. Stimulus design [time x (delays * pixels)] of each session, shared by all FOVs; each FOV keeps its
+    # cropped pixels
+    designs = [make_stim_toeplitz(frames, t_stim, rf_bins) for frames, t_stim in zip(all_frames, t_stims)]
 
-    # %% Step 1b. Running design [time x lags]: z-scored running speed around each sample
+    # %% Step 1b. Running design [time x lags] of each session: z-scored running speed around each sample
     if running_regressor:
-        wheel = one.load_object(session_path, "wheel", collection="alf")
-        model_dt = np.median(np.diff(t_toeplitz))
+        model_dt = np.median(np.diff(designs[0][1]))
         run_bins = np.arange(floor(run_time_limits[0] / model_dt), ceil(run_time_limits[1] / model_dt) + 1)
         t_run = run_bins * model_dt
-        speed = np.interp(t_toeplitz, wheel.timestamps, np.abs(wheel.velocity), left=np.nan, right=np.nan)
-        speed = (speed - np.nanmean(speed)) / np.nanstd(speed, ddof=1)
-        # Column r holds the speed run_bins[r] samples away; 0 outside the recording or where NaN.
-        running = np.zeros((len(speed), len(run_bins)))
-        for r, lag in enumerate(run_bins):
-            source = np.arange(len(speed)) + lag
-            inside = (source >= 0) & (source < len(speed))
-            running[inside, r] = speed[source[inside]]
-        running = np.nan_to_num(running)
-    else:
-        running = np.zeros((len(t_toeplitz), 0))
+    runnings = []
+    for s, (_, t_toeplitz) in zip(sessions, designs):
+        if running_regressor:
+            wheel = one.load_object(s, "wheel", collection="alf")
+            speed = np.interp(t_toeplitz, wheel.timestamps, np.abs(wheel.velocity), left=np.nan, right=np.nan)
+            speed = (speed - np.nanmean(speed)) / np.nanstd(speed, ddof=1)
+            # Column r holds the speed run_bins[r] samples away; 0 outside the recording or where NaN.
+            running = np.zeros((len(speed), len(run_bins)))
+            for r, lag in enumerate(run_bins):
+                source = np.arange(len(speed)) + lag
+                inside = (source >= 0) & (source < len(speed))
+                running[inside, r] = speed[source[inside]]
+            runnings.append(np.nan_to_num(running))
+        else:
+            runnings.append(np.zeros((len(t_toeplitz), 0)))
 
     # %% Steps 2-9 for each FOV
     results = {}  # FOV collection -> ALFPath of the run's meta.json
@@ -189,41 +206,68 @@ def map_average_rf(one, session_path, settings):
                               row_edges[kept_rows[0]], row_edges[kept_rows[-1] + 1]])
         kept_pixels = np.zeros((n_cols, n_rows), bool)
         kept_pixels[np.ix_(kept_cols, kept_rows)] = True
-        fov_toeplitz = toeplitz[:, np.tile(kept_pixels.ravel(), len(rf_bins))]  # pixel order as in frames
+        kept_predictors = np.tile(kept_pixels.ravel(), len(rf_bins))  # pixel order as in frames
 
-        mpci = one.load_object(session_path, "mpci", collection=fov)
-        rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute="mpciROITypes")
+        mpcis, rois = [], None
+        for s in sessions:
+            if fov not in one.list_collections(s, collection="alf/FOV_??"):
+                raise FileNotFoundError(f"{fov}: not in {s.session_path_short()}; joint sessions need the same FOVs")
+            mpci = one.load_object(s, "mpci", collection=fov)
+            for key in ("ROIActivityF", "ROINeuropilActivityF", "ROIActivityDeconvolved"):
+                mpci[key] = mpci[key].reshape(len(mpci.times), -1)  # ONE loads a single-ROI column as a vector
+            mpcis.append(mpci)
+            if rois is None:
+                rois = one.load_object(s, "mpciROIs", collection=fov, attribute="mpciROITypes")
+            elif not (np.array_equal(one.load_dataset(s, "mpciROIs.mpciROITypes.npy", collection=fov),
+                                     rois.mpciROITypes)
+                      and np.array_equal(one.load_dataset(s, "mpciROIs.stackPos.npy", collection=fov),
+                                         one.load_dataset(session_path, "mpciROIs.stackPos.npy", collection=fov))):
+                raise ValueError(f"{fov}: the ROIs of {s.session_path_short()} differ from those of "
+                                 f"{session_path.session_path_short()}; joint sessions need the same ROIs "
+                                 f"(converted from one Suite2p run)")
 
         # Step 2. Calcium traces
-        if signal == "traces":
-            # a. Curated neurons with a non-zero F trace.
-            roi_index = np.flatnonzero((rois.mpciROITypes == 1) & mpci.ROIActivityF.any(0))
-            # b. Smooth F and Fneu, then LFR neuropil correction.
-            F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), smoothing_sigma)
-            Fneu = gaussian_smooth(mpci.ROINeuropilActivityF[:, roi_index].astype(float), smoothing_sigma)
-            ca_traces = estimate_neuropil_lfr(F, Fneu)
-            # High-pass: subtract a centred moving median (NaNs ignored).
-            if high_pass_s:
-                window = round(high_pass_s / np.median(np.diff(mpci.times)))
-                ca_traces -= pd.DataFrame(ca_traces).rolling(window, center=True, min_periods=1).median().to_numpy()
-        else:
-            # a-b. Curated neurons, deconvolved activity (Gaussian-smoothed if deconv_smoothing_sigma).
-            roi_index = np.flatnonzero(rois.mpciROITypes == 1)
-            ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
-            if deconv_smoothing_sigma:
-                ca_traces = gaussian_smooth(ca_traces, deconv_smoothing_sigma)
+        # a. Curated neurons; with traces, with a non-zero F trace (in every session).
+        roi_index = np.flatnonzero((rois.mpciROITypes == 1) & np.all(
+            [mpci.ROIActivityF.any(0) if signal == "traces" else True for mpci in mpcis], 0))
         n_neurons = len(roi_index)
         print(f"{fov}: {n_neurons} neurons ({signal}, running regressor {'on' if running_regressor else 'off'}, "
-              f"L1 {'on' if l1_enabled else 'off'})")
+              f"L1 {'on' if l1_enabled else 'off'}" + (f", {len(sessions)} sessions)" if len(sessions) > 1 else ")"))
 
-        # c. Crop to the stimulus period plus padding, sample at stimulus times, z-score.
-        in_window = (mpci.times > t_stim[0] - padding) & (mpci.times < t_stim[-1] + padding)
-        ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
-        z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
+        # b-d per session, then stacked: samples of the first session, then of each joint session.
+        z_parts, design_parts, run_parts, valid_parts = [], [], [], []
+        for mpci, t_stim, (toeplitz, t_toeplitz), running in zip(mpcis, t_stims, designs, runnings):
+            if signal == "traces":
+                # b. Smooth F and Fneu, then LFR neuropil correction.
+                F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), smoothing_sigma)
+                Fneu = gaussian_smooth(mpci.ROINeuropilActivityF[:, roi_index].astype(float), smoothing_sigma)
+                ca_traces = estimate_neuropil_lfr(F, Fneu)
+                # High-pass: subtract a centred moving median (NaNs ignored).
+                if high_pass_s:
+                    window = round(high_pass_s / np.median(np.diff(mpci.times)))
+                    ca_traces -= pd.DataFrame(ca_traces).rolling(window, center=True, min_periods=1).median().to_numpy()
+            else:
+                # b. Deconvolved activity (Gaussian-smoothed if deconv_smoothing_sigma).
+                ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
+                if deconv_smoothing_sigma:
+                    ca_traces = gaussian_smooth(ca_traces, deconv_smoothing_sigma)
 
-        # d. Drop samples where every neuron is NaN; zero-fill neurons with few NaNs; skip the rest.
-        valid_times = ~np.isnan(z_traces).all(1)
-        z_traces, design, run_design = z_traces[valid_times], fov_toeplitz[valid_times], running[valid_times]
+            # c. Crop to the stimulus period plus padding, sample at stimulus times, z-score.
+            in_window = (mpci.times > t_stim[0] - padding) & (mpci.times < t_stim[-1] + padding)
+            ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
+            z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
+
+            # d. Drop samples where every neuron is NaN.
+            valid = ~np.isnan(z_traces).all(1)
+            z_parts.append(z_traces[valid])
+            design_parts.append(toeplitz[np.ix_(valid, kept_predictors)])
+            run_parts.append(running[valid])
+            valid_parts.append(valid)
+        z_traces, design, run_design = np.vstack(z_parts), np.vstack(design_parts), np.vstack(run_parts)
+        valid_times = np.concatenate(valid_parts)
+        samples = np.repeat(np.arange(len(sessions)), [len(z) for z in z_parts])  # session of each sample
+
+        # d. Zero-fill neurons with few NaNs; skip the rest.
         few_nans = np.isnan(z_traces).mean(0) <= max_nan_fraction
         z_traces[:, few_nans] = np.nan_to_num(z_traces[:, few_nans])
         valid_units = ~np.isnan(z_traces).any(0)
@@ -232,6 +276,7 @@ def map_average_rf(one, session_path, settings):
         blank = (design == 0).all(1)
         valid_times[np.flatnonzero(valid_times)[blank]] = False
         z_traces, design, run_design = z_traces[~blank], design[~blank], run_design[~blank]
+        samples = samples[~blank]
 
         # f. ON predictors (positive entries) then OFF predictors (negative entries), globally normalised.
         stim = np.hstack([np.clip(design, 0, None), np.clip(design, None, 0)])
@@ -398,6 +443,9 @@ def map_average_rf(one, session_path, settings):
                 "rois": f"{fov}/mpciROIs.mpciROITypes == 1",
                 "stimulus": ["alf/_ibl_passiveRFM.times", "raw_passive_data/_iblrig_RFMapStim.raw.bin"],
                 "wheel": "alf/_ibl_wheel" if running_regressor else None,
+                # sessions fitted (this one first) and the samples each contributed, in this order in the fit
+                "sessions": [s.session_path_short() for s in sessions],
+                "samples": np.bincount(samples, minlength=len(sessions)).tolist(),
             },
             "settings": saved_settings,
             "stimulusCrop": {
@@ -565,7 +613,8 @@ def map_average_rf(one, session_path, settings):
     Dimensions: N/A
     Format: json
     Description: Metadata of one RF-mapping run.
-    Keys: created (date and time of the run); inputs (datasets used); settings (all settings after defaults,
+    Keys: created (date and time of the run); inputs (datasets used, in this session and, with joint_sessions, in each
+    session listed in inputs sessions; samples: samples each session contributed to the fit); settings (all settings after defaults,
     stimulus_edges_deg and sparse_noise_shape as named fields); rfDelays (seconds after each stimulus frame, one per
     maps delay); runLags (seconds, one per runningKernels column, null without the running regressor);
     stimulusCrop (hemisphere of the FOV, original stimulus columns and rows kept, edges of the kept area in degrees);

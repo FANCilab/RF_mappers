@@ -105,7 +105,7 @@ def plot_group(one, settings):
             print(f"{s['label']}: rebuilding the traces for the explained variance")
             ev_fovs = []
             for r in s["runs"]:
-                _, z_traces, _, stim_prediction = model_traces(one, s["session_path"], r["fov"], r["rf"], r["meta"])
+                _, z_traces, _, stim_prediction, _ = model_traces(one, s["session_path"], r["fov"], r["rf"], r["meta"])
                 ev_fovs.append(explained_variance(z_traces, stim_prediction))
             ev.append(np.concatenate(ev_fovs))
             is_significant.append(np.concatenate([r["rf"]["pValues"] < r["settings"]["max_p_val"] for r in s["runs"]]))

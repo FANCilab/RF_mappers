@@ -64,6 +64,7 @@ RF_MAP_COLORS = LinearSegmentedColormap.from_list(
 AZIMUTH_LABEL = "Azimuth (deg, contralateral > 0)"
 STRF_ELLIPSE_FRACTION = 0.40  # stRF: the dotted ellipse holds this fraction of the fitted Gaussian (about 1 sigma)
 POSITION_COLORS = colormaps["jet"]  # RF azimuth / elevation overlays
+JOINT_GAP_S = 30  # traces of a joint map: each session starts this many s after the previous one ends
 
 
 def load_runs(one, session_path, signal="latest", revision="latest"):
@@ -243,14 +244,15 @@ def plot_session(one, session_path, settings):
                         plot_strf(folder, title, kind, n, rf, maps, gauss, edges, meta)
         if settings["predicted_vs_actual"] or settings["explained_variance"]:
             # Traces as fit, rebuilt once; the stimulus EV over all samples (as in the shift test) is also pooled below.
-            t_samples, z_traces, prediction, stim_prediction = model_traces(one, session_path, fov, rf, meta)
+            t_samples, z_traces, prediction, stim_prediction, starts = model_traces(one, session_path, fov, rf, meta)
             r["ev_all"] = ev_all = explained_variance(z_traces, stim_prediction)
         if settings["predicted_vs_actual"]:
             median_ev = int(np.nanargmin(np.abs(ev_all - np.nanmedian(ev_all))))
             neurons = good_ranked[:5] + ([median_ev] if median_ev not in good_ranked[:5] else [])
             for n in neurons:
                 note = "neuron with median EV" if n == median_ev else "best peak/noise"
-                plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, prediction, ev_all)
+                plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, prediction, ev_all,
+                                         starts, meta["inputs"].get("sessions", ()))
         if settings["peak_time_courses"] and good_ranked:
             plot_peak_time_courses(folder, title, good_ranked[:5], rf, maps, gauss, edges, meta)
         if settings["roi_overlays"] or settings["rf_roi_overlay"] or settings["rf_position_overlays"]:
@@ -365,9 +367,9 @@ def plot_roi_with_overlays(one, session_path, settings, fov, roi):
         azimuth_limits = azimuth_window(r["edges"], settings["azimuth_range_contra_deg"])
         plot_rf_map(folder, title, kind, n, rf, r["maps"], r["gauss"], r["edges"], azimuth_limits, meta)
         plot_strf(folder, title, kind, n, rf, r["maps"], r["gauss"], r["edges"], meta)
-    t_samples, z_traces, prediction, stim_prediction = model_traces(one, session_path, fov, rf, meta)
+    t_samples, z_traces, prediction, stim_prediction, starts = model_traces(one, session_path, fov, rf, meta)
     plot_predicted_vs_actual(folder, title, "selected ROI", n, rf, t_samples, z_traces, prediction,
-                             explained_variance(z_traces, stim_prediction))
+                             explained_variance(z_traces, stim_prediction), starts, meta["inputs"].get("sessions", ()))
     return Path(settings["output_dir"])
 
 
@@ -587,72 +589,92 @@ def model_traces(one, session_path, fov, rf, meta):
     """Rebuild the traces the run was fit to and the model's prediction of them.
 
     Repeats the stimulus and steps 1-2 of map_average_rf with the run's settings (meta.json), so it must be kept in
-    step with that code; the rebuilt neurons are checked against the saved mpciROIs.
-    Returns t_samples, z_traces [samples x neurons], prediction (stimulus + running model) and stim_prediction
-    (stimulus part only). Never-stimulated predictors have NaN coefficients in maps and are left out.
+    step with that code; the rebuilt neurons are checked against the saved mpciROIs. A joint map (settings
+    joint_sessions) is rebuilt from each of its sessions, stacked in the order of the fit.
+    Returns t_samples, z_traces [samples x neurons], prediction (stimulus + running model), stim_prediction
+    (stimulus part only) and session_starts (time in t_samples where each session starts). Each session keeps its
+    own clock, shifted to start JOINT_GAP_S after the previous one ends. Never-stimulated predictors have NaN
+    coefficients in maps and are left out.
     """
     run = meta["settings"]
     n_rows, n_cols = run["sparse_noise_shape"]["rows"], run["sparse_noise_shape"]["columns"]
-
-    # Stimulus and step 1a: design [time x (delays * kept pixels)]
-    t_stim = one.load_dataset(session_path, "_ibl_passiveRFM.times.npy", collection="alf", check_hash=False)
-    raw_path = one.load_dataset(session_path, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data",
-                                check_hash=False)
-    frames = np.fromfile(raw_path, dtype=np.int8).reshape(len(t_stim), n_cols, n_rows)
-    frames = np.select([frames == -1, frames == 0], [-1.0, 1.0], 0.0)  # [frame x cols x rows]
-    frame_dt = np.median(np.diff(t_stim))
-    rf_time_limits = run["rf_time_limits"]
-    rf_bins = np.arange(floor(rf_time_limits[0] / frame_dt), ceil(rf_time_limits[1] / frame_dt) + 1)
-    toeplitz, t_toeplitz = make_stim_toeplitz(frames, t_stim, rf_bins)
+    session_path = ALFPath(session_path)
+    sessions = [session_path] + [ALFPath(one.cache_dir) / s for s in run.get("joint_sessions", [])]
     kept_pixels = np.zeros((n_cols, n_rows), bool)
     kept_pixels[np.ix_(meta["stimulusCrop"]["keptColumns"], meta["stimulusCrop"]["keptRows"])] = True
-    fov_toeplitz = toeplitz[:, np.tile(kept_pixels.ravel(), len(rf_bins))]
 
-    # Step 1b: running design [time x lags]
+    # Stimulus and step 1a: design [time x (delays * kept pixels)] of each session; RF delays of the first
+    stimuli = []
+    for s in sessions:
+        t_stim = one.load_dataset(s, "_ibl_passiveRFM.times.npy", collection="alf", check_hash=False)
+        raw_path = one.load_dataset(s, "_iblrig_RFMapStim.raw.bin", collection="raw_passive_data", check_hash=False)
+        frames = np.fromfile(raw_path, dtype=np.int8).reshape(len(t_stim), n_cols, n_rows)
+        stimuli.append((t_stim, np.select([frames == -1, frames == 0], [-1.0, 1.0], 0.0)))  # [frame x cols x rows]
+    frame_dt = np.median(np.diff(stimuli[0][0]))
+    rf_time_limits = run["rf_time_limits"]
+    rf_bins = np.arange(floor(rf_time_limits[0] / frame_dt), ceil(rf_time_limits[1] / frame_dt) + 1)
+    designs = [make_stim_toeplitz(frames, t_stim, rf_bins) for t_stim, frames in stimuli]
+    kept_predictors = np.tile(kept_pixels.ravel(), len(rf_bins))
     if run["running_regressor"]:
-        wheel = one.load_object(session_path, "wheel", collection="alf", check_hash=False)
-        model_dt = np.median(np.diff(t_toeplitz))
+        model_dt = np.median(np.diff(designs[0][1]))
         run_time_limits = run["run_time_limits"]
         run_bins = np.arange(floor(run_time_limits[0] / model_dt), ceil(run_time_limits[1] / model_dt) + 1)
-        speed = np.interp(t_toeplitz, wheel.timestamps, np.abs(wheel.velocity), left=np.nan, right=np.nan)
-        speed = (speed - np.nanmean(speed)) / np.nanstd(speed, ddof=1)
-        running = np.zeros((len(speed), len(run_bins)))
-        for r, lag in enumerate(run_bins):
-            source = np.arange(len(speed)) + lag
-            inside = (source >= 0) & (source < len(speed))
-            running[inside, r] = speed[source[inside]]
-        running = np.nan_to_num(running)
-    else:
-        running = np.zeros((len(t_toeplitz), 0))
 
-    # Step 2: calcium traces
-    mpci = one.load_object(session_path, "mpci", collection=fov, check_hash=False)
     rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute="mpciROITypes", check_hash=False)
-    if run["signal"] == "traces":
-        roi_index = np.flatnonzero((rois.mpciROITypes == 1) & mpci.ROIActivityF.any(0))
-        F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), run["smoothing_sigma"])
-        Fneu = gaussian_smooth(mpci.ROINeuropilActivityF[:, roi_index].astype(float), run["smoothing_sigma"])
-        ca_traces = estimate_neuropil_lfr(F, Fneu)
-        if run["high_pass_s"]:
-            window = round(run["high_pass_s"] / np.median(np.diff(mpci.times)))
-            ca_traces -= pd.DataFrame(ca_traces).rolling(window, center=True, min_periods=1).median().to_numpy()
-    else:
-        roi_index = np.flatnonzero(rois.mpciROITypes == 1)
-        ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
-        if run["deconv_smoothing_sigma"]:
-            ca_traces = gaussian_smooth(ca_traces, run["deconv_smoothing_sigma"])
-    if not np.array_equal(roi_index, rf["mpciROIs"]):
+    chosen = rois.mpciROITypes == 1  # neurons as map_average_rf chooses them: curated; traces: non-zero F everywhere
+    roi_index = rf["mpciROIs"]
+    z_parts, design_parts, run_parts, time_parts, session_starts = [], [], [], [], []
+    for s, (t_stim, _), (toeplitz, t_toeplitz) in zip(sessions, stimuli, designs):
+        # Step 1b: running design [time x lags]
+        if run["running_regressor"]:
+            wheel = one.load_object(s, "wheel", collection="alf", check_hash=False)
+            speed = np.interp(t_toeplitz, wheel.timestamps, np.abs(wheel.velocity), left=np.nan, right=np.nan)
+            speed = (speed - np.nanmean(speed)) / np.nanstd(speed, ddof=1)
+            running = np.zeros((len(speed), len(run_bins)))
+            for r, lag in enumerate(run_bins):
+                source = np.arange(len(speed)) + lag
+                inside = (source >= 0) & (source < len(speed))
+                running[inside, r] = speed[source[inside]]
+            running = np.nan_to_num(running)
+        else:
+            running = np.zeros((len(t_toeplitz), 0))
+
+        # Step 2: calcium traces of the run's neurons (checked below)
+        mpci = one.load_object(s, "mpci", collection=fov, check_hash=False)
+        for key in ("ROIActivityF", "ROINeuropilActivityF", "ROIActivityDeconvolved"):
+            mpci[key] = mpci[key].reshape(len(mpci.times), -1)  # ONE loads a single-ROI column as a vector
+        if run["signal"] == "traces":
+            chosen &= mpci.ROIActivityF.any(0)
+            F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), run["smoothing_sigma"])
+            Fneu = gaussian_smooth(mpci.ROINeuropilActivityF[:, roi_index].astype(float), run["smoothing_sigma"])
+            ca_traces = estimate_neuropil_lfr(F, Fneu)
+            if run["high_pass_s"]:
+                window = round(run["high_pass_s"] / np.median(np.diff(mpci.times)))
+                ca_traces -= pd.DataFrame(ca_traces).rolling(window, center=True, min_periods=1).median().to_numpy()
+        else:
+            ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
+            if run["deconv_smoothing_sigma"]:
+                ca_traces = gaussian_smooth(ca_traces, run["deconv_smoothing_sigma"])
+        in_window = (mpci.times > t_stim[0] - run["padding"]) & (mpci.times < t_stim[-1] + run["padding"])
+        ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
+        z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
+        valid = ~np.isnan(z_traces).all(1)
+        z_parts.append(z_traces[valid])
+        design_parts.append(toeplitz[np.ix_(valid, kept_predictors)])
+        run_parts.append(running[valid])
+        times = t_toeplitz[valid]
+        shift = time_parts[-1][-1] + JOINT_GAP_S - times[0] if time_parts else 0.0  # after the previous session
+        time_parts.append(times + shift)
+        session_starts.append(times[0] + shift)
+
+    if not np.array_equal(np.flatnonzero(chosen), roi_index):
         raise ValueError(f"{fov}: rebuilt neurons differ from the run's mpciROIs; data or code changed since the run")
-    in_window = (mpci.times > t_stim[0] - run["padding"]) & (mpci.times < t_stim[-1] + run["padding"])
-    ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
-    z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
-    valid_times = ~np.isnan(z_traces).all(1)
-    z_traces, design, run_design = z_traces[valid_times], fov_toeplitz[valid_times], running[valid_times]
+    z_traces, design, run_design = np.vstack(z_parts), np.vstack(design_parts), np.vstack(run_parts)
+    t_samples = np.concatenate(time_parts)
     few_nans = np.isnan(z_traces).mean(0) <= run["max_nan_fraction"]
     z_traces[:, few_nans] = np.nan_to_num(z_traces[:, few_nans])
     blank = (design == 0).all(1)
-    valid_times[np.flatnonzero(valid_times)[blank]] = False
-    z_traces, design, run_design = z_traces[~blank], design[~blank], run_design[~blank]
+    z_traces, design, run_design, t_samples = z_traces[~blank], design[~blank], run_design[~blank], t_samples[~blank]
     stim = np.hstack([np.clip(design, 0, None), np.clip(design, None, 0)])
     stim = (stim - stim.mean()) / stim.std(ddof=1)
     if run["running_regressor"] and run_design.std(ddof=1) > 0:
@@ -666,16 +688,23 @@ def model_traces(one, session_path, fov, rf, meta):
     prediction = stim_prediction.copy()
     if run["running_regressor"]:
         prediction[:, fitted] += run_design @ rf["runningKernels"][fitted].T
-    return t_toeplitz[valid_times], z_traces, prediction, stim_prediction
+    return t_samples, z_traces, prediction, stim_prediction, session_starts
 
 
-def plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, prediction, ev_all):
-    """5. Calcium trace the model was fit to and the model's prediction, over the whole recording."""
+def plot_predicted_vs_actual(folder, title, note, n, rf, t_samples, z_traces, prediction, ev_all,
+                             session_starts=(), sessions=()):
+    """5. Calcium trace the model was fit to and the model's prediction, over the whole recording; a joint map: its
+    sessions one after another, each start marked with the session's name."""
     roi = rf["mpciROIs"][n]
     fig = Figure(figsize=(13, 4.8), layout="constrained")
     ax = fig.subplots()
     ax.plot(t_samples, z_traces[:, n], linewidth=0.8, label="trace (z-scored, as fit)")
     ax.plot(t_samples, prediction[:, n], linewidth=1.1, label="model prediction")
+    if len(session_starts) > 1:
+        for start, name in zip(session_starts, sessions):
+            ax.axvline(start, color="k", linestyle="--", linewidth=0.8)
+            ax.annotate(name, (start, 1), xycoords=("data", "axes fraction"), xytext=(3, -3),
+                        textcoords="offset points", va="top", fontsize=8)
     ax.legend(frameon=False, loc="upper right")
     ax.set(xlabel="Time (s)", ylabel="z-scored activity")
     ax.set_title(f"{title}\nROI {roi} ({note}) | EV {ev_all[n]:.3f} all samples, {rf['explainedVariance'][n]:.3f} "

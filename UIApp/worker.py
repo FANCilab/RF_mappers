@@ -1,11 +1,15 @@
 """Runs the steps of the RF-mapping app in its own process, so the app stays responsive and can stop them.
 
 Reads a job (JSON) from stdin: paths (raw, processed, one_root), session (subject, date YYYYMMDD, number), steps
-(["detect"], or any of "convert", "map" in that order, or ["plot"]: save the plots of a ROI) and the settings of each
-step. Prints the output of the backends (OneConverter, mapAverageRF, single_session_plots); lines starting with "@@ "
+(["detect"], ["batches"], ["joint"], or any of "convert", "map" in that order, or ["plot"]: save the plots of a ROI)
+and the settings of each step. Joint sessions (job "joint": the Suite2p batch and the sessions; map settings
+joint_sessions) not yet in the ONE root are converted with the exporters and settings of the session selected: by
+the "joint" step, when they are chosen, and again if needed before a joint map.
+Prints the output of the backends (OneConverter, mapAverageRF, single_session_plots); lines starting with "@@ "
 are events for the app, as JSON: start, progress, done (per step), detected (exporters of the session and their
-settings), error. Progress of mapping (per FOV and stage) comes from the lines the mapper prints and the functions it
-calls (see watching); the mapper itself is not changed.
+settings), batches (Suite2p runs holding the session, with their sessions), error. Progress of mapping (per FOV and
+stage) comes from the lines the mapper prints and the functions it calls (see watching); the mapper itself is not
+changed for it.
 """
 import json
 import logging
@@ -63,15 +67,56 @@ def session_path(job):
             / f"{session['number']:03d}")
 
 
+def exporter_settings(job):
+    """Exporters that find data for the session: {exporter: {setting: value}}."""
+    return {type(e).__name__: {key: getattr(e, key) for key in e.settings} for e in converter(job).exporters}
+
+
 def detect(job):
     """Exporters that find data for the session, with their settings."""
-    session = converter(job)
-    emit("detected", session=job["session"],
-         exporters={type(e).__name__: {key: getattr(e, key) for key in e.settings} for e in session.exporters})
+    emit("detected", session=job["session"], exporters=exporter_settings(job))
+
+
+def session_key(data_path):
+    """(subject, YYYYMMDD, number) of a raw session folder <...>/2P/<subject>/<YYYYMMDD>/<n> (as OneConverter reads
+    Suite2p's data_path)."""
+    parts = [part for part in str(data_path).replace("\\", "/").split("/") if part]
+    i = max(i for i, part in enumerate(parts) if part.casefold() == MODALITY.casefold())
+    return parts[i + 1], parts[i + 2].replace("-", ""), int(parts[i + 3])
+
+
+def batches(job):
+    """Suite2p runs (batches) that hold the session, as OneConverter finds them, each with the sessions it holds
+    (its db.npy data_path, in order), and the batch OneConverter selects by default."""
+    import numpy as np
+    settings = exporter_settings(job).get("MpciExporter", {})
+    folder = Path(job["paths"]["processed"]) / MODALITY / job["session"]["subject"]
+    found = {}
+    for batch in settings.get("batch_list", []):
+        data_paths = np.load(folder / batch / "db.npy", allow_pickle=True).item()["data_path"]
+        data_paths = [data_paths] if isinstance(data_paths, (str, Path)) else data_paths
+        found[str(batch)] = [dict(zip(("subject", "date", "number"), session_key(p))) for p in data_paths]
+    selected = settings.get("selected_batch")
+    emit("batches", session=job["session"], batches=found, selected=None if selected is None else str(selected))
+
+
+def convert_joint(job):
+    """Convert the joint sessions not yet in the ONE root (no FOV), with the exporters and settings of the session
+    selected (those of the panel; for a converted session, as detected for it) and its Suite2p batch."""
+    chosen = job["convert"]["exporters"] or {
+        name: {key: value for key, value in settings.items() if key != "batch_list"}
+        for name, settings in exporter_settings(job).items()}
+    chosen = {name: {**settings, "selected_batch": job["joint"]["batch"]} if name == "MpciExporter" else settings
+              for name, settings in chosen.items()}
+    for session in job["joint"]["sessions"]:
+        joint = {**job, "session": session, "convert": {"exporters": chosen, "force_export": False}}
+        if not any(session_path(joint).glob("alf/FOV_??")):
+            convert(joint)
 
 
 def convert(job):
-    emit("start", step="convert", text="converting")
+    session = job["session"]
+    emit("start", step="convert", text=f"converting {session['subject']}/{session['date']}/{session['number']}")
     session = converter(job)
     chosen = job["convert"]["exporters"]  # {exporter: {setting: value}}, ticked exporters only
     session.exporters[:] = [e for e in session.exporters if type(e).__name__ in chosen]
@@ -205,10 +250,19 @@ def main():
         if job["steps"] == ["detect"]:
             detect(job)
             return
+        if job["steps"] == ["batches"]:
+            batches(job)
+            return
         one = None
         for step in job["steps"]:
             if step == "convert":
                 convert(job)
+                continue
+            if step in ("joint", "map") and job.get("joint"):  # joint sessions: converted when chosen (and if still
+                step, mapping = "convert", step == "map"           # needed, before mapping them)
+                convert_joint(job)
+                step = "map" if mapping else "joint"
+            if step == "joint":
                 continue
             if one is None:  # after the conversion; mapping first indexes the ONE root as it is now, saving plots
                 from one.alf.cache import make_parquet_db  # (into a folder outside it) leaves it untouched
