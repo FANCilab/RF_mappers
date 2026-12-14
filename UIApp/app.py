@@ -12,7 +12,9 @@ sessions of the same Suite2p run (same ROIs) to map together with the session: t
 then, with the session's exporter settings and batch, and their FOVs join the hemisphere choices; Map average RF then
 maps them all, the results, with the list of sessions, saved in the session selected only. Each run in the list
 (with its number of sessions) has a Settings popup with the run's settings (meta.json): edited, they map the session
-again (Run again).
+again (Run again). Selecting a converted session fills the converter fields with the settings it was converted with
+(alf/_fanci_conversion.meta.json, written by OneConverter); selecting a run fills the mapper fields, the hemispheres,
+the joint sessions and the sparse-noise shape and edges with those of the run (its meta.json).
 Steps run one job at a time in a separate process (worker.py), which Stop ends.
 Middle and right (viewer.py): the FOVs of the session selected and the RFs of the run selected; Save plots, under the
 ROI plots, writes the selected ROI's figures and the run's overlay figures (PNG and SVG) into a folder chosen in a
@@ -30,16 +32,17 @@ import re
 import sys
 import warnings
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                               QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QMessageBox,
-                               QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
-                               QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractSlider, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+                               QMessageBox, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton,
+                               QScrollArea, QScrollBar, QSpinBox, QSplitter, QTreeWidget, QTreeWidgetItem,
+                               QTreeWidgetItemIterator, QVBoxLayout, QWidget)
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -64,12 +67,29 @@ STIMULUS_KEYS = ("sparse_noise_shape", "stimulus_edges_deg")  # sparse-noise set
 EXPORTER_TITLES = {"MpciExporter": "2P", "SparseNoiseExporter": "Sparse noise", "WheelExporter": "Wheel"}
 MAIN_MAP_SETTINGS = ("signal", "rf_time_limits", "n_shifts", "l1_enabled", "running_regressor")
 META_NAME = "_ss_averageRFRun.meta.json"
+CONVERSION_RECORD = "alf/_fanci_conversion.meta.json"  # OneConverter's record of a session's conversion
 ROLE = Qt.UserRole
 CONVERTED_COLOR = QColor("#c8eec8")  # sessions converted into the ONE root, and their date and subject folders
 HELP_COLOR = QColor("#1f5fbf")  # the "?" of a dataset in the session tree
 MAIN_BUTTON = ("QPushButton {background: #1f5fbf; color: white; font-weight: bold; font-size: 11pt; min-height: 40px;"
                " border-radius: 4px; padding: 0 14px;} QPushButton:hover {background: #2a6fd6;}"
                " QPushButton:disabled {background: #c9c9c9; color: #7a7a7a;}")  # Convert to ONE, Map average RF, Save plots
+STEP_BOX = ("QGroupBox#step {background: white; border: 1px solid #c4c9d1; border-radius: 8px; margin-top: 16px;"
+            " padding-top: 8px; font-weight: bold; font-size: 11pt;}"
+            " QGroupBox#step::title {subcontrol-origin: margin; left: 6px; padding: 0 4px; color: #2b3440;}")
+# 1. Convert to ONE and 2. Map average RF: white cards; the exporter groups inside Convert keep the default outline
+
+
+class NoWheelChanges(QObject):
+    """Installed on the app: the mouse wheel never changes a spin box, drop-down or slider; over one, it scrolls what
+    holds it instead (the event goes on to the parent), so scrolling down the settings cannot change them."""
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Wheel and isinstance(watched, (QAbstractSpinBox, QComboBox, QAbstractSlider))
+                and not isinstance(watched, QScrollBar)):
+            event.ignore()
+            return True
+        return False
 
 
 def as_text(value):
@@ -270,6 +290,7 @@ class App(QMainWindow):
         self.batches = {}  # (paths, session) -> Suite2p runs holding the session (event of the worker's batches step)
         self.job_started = set()  # steps of the running job that have started (a joint map may also convert)
         self.found = None  # exporters detected for the session selected, with their settings (None: not detected)
+        self.conversion = None  # record of the conversion of the session selected (None: not converted, or no record)
         self.viewer = Viewer()
         self.viewer.save_button.setStyleSheet(MAIN_BUTTON)
         self.viewer.save_button.clicked.connect(self.save_plots)
@@ -332,7 +353,8 @@ class App(QMainWindow):
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.bars, self.step_buttons = {}, {}
 
-        convert = QGroupBox("1. Convert to ONE")
+        convert = QGroupBox("1. Convert to ONE", objectName="step")
+        convert.setStyleSheet(STEP_BOX)
         layout = QVBoxLayout(convert)
         self.detection = QLabel()  # detection of the exporters of the session selected
         self.detection.setWordWrap(True)
@@ -369,7 +391,8 @@ class App(QMainWindow):
         layout.addWidget(self.force_export)
         layout.addWidget(self.action_row("Convert to ONE", ["convert"]))
 
-        mapper = QGroupBox("2. Map average RF")
+        mapper = QGroupBox("2. Map average RF", objectName="step")
+        mapper.setStyleSheet(STEP_BOX)
         form = QFormLayout(mapper)
         self.map_fields = {"signal": QComboBox(), "rf_time_limits": QLineEdit(as_text(DEFAULT_SETTINGS["rf_time_limits"])),
                            "n_shifts": QSpinBox(), "l1_enabled": QCheckBox(), "running_regressor": QCheckBox()}
@@ -645,6 +668,7 @@ class App(QMainWindow):
 
     def on_run(self, item):
         self.revision_selected = item.data(0, ROLE) if item else None
+        self.show_run()
         self.update_controls()
         self.update_viewer()
 
@@ -669,7 +693,8 @@ class App(QMainWindow):
 
     def select_session(self, session_item):
         """Status and RF runs of the session selected; exporters detected when the session changes, unless it is
-        converted (then only when Export again is ticked)."""
+        converted (then only when Export again is ticked). A converted session fills the converter fields with the
+        settings of its conversion, and its run selected (the latest) the mapper fields with those of the run."""
         changed = session_item is not self.session_item
         self.session_item = session_item
         self.session = None if session_item is None else {
@@ -685,7 +710,59 @@ class App(QMainWindow):
             self.hemispheres = {}  # new session: all FOVs left
             self.fill_hemispheres()
             self.force_export.setChecked(False)  # never carried over to another session
+            self.conversion = self.conversion_record(self.session)
+            self.show_conversion()
             self.detect_if_needed()
+        self.show_run()
+
+    def conversion_record(self, session):
+        """The record of a converted session's conversion (OneConverter's alf/_fanci_conversion.meta.json); None
+        when the session is not converted."""
+        path = None if session is None else self.session_path(session) / CONVERSION_RECORD
+        return json.loads(path.read_text(encoding="utf-8")) if path and path.is_file() else None
+
+    def converted_batch(self):
+        """The Suite2p run the session selected was converted with, as the worker lists runs; None if not converted
+        (or without 2P data)."""
+        mpci = self.conversion["exporters"].get("MpciExporter") if self.conversion else None
+        return str(Path(mpci["settings"]["selected_batch"])) if mpci else None
+
+    def show_conversion(self):
+        """Converter fields: the settings the session selected was converted with (the Suite2p run: in show_found).
+        Not converted: unchanged."""
+        if not self.conversion:
+            return
+        exporters = {name: exporter["settings"] for name, exporter in self.conversion["exporters"].items()}
+        if "MpciExporter" in exporters:
+            self.mid_frame_times.setChecked(exporters["MpciExporter"]["mid_frame_times"])
+        if "SparseNoiseExporter" in exporters:
+            settings = exporters["SparseNoiseExporter"]
+            for key in STIMULUS_KEYS:
+                self.stimulus[key].setText(as_text(settings[key]))
+            for colour, spin in self.stimulus_values.items():
+                spin.setValue(settings["stimulus_values"][colour])
+        if "WheelExporter" in exporters:
+            self.encoder_counts.setValue(exporters["WheelExporter"]["encoder_counts_per_revolution"])
+
+    def show_run(self):
+        """Mapper fields, hemispheres, joint sessions and the sparse-noise shape and edges: the settings of the run
+        selected (its meta.json). No run selected: unchanged."""
+        if not self.revision_selected:
+            return
+        settings = self.rf_runs(self.session)[self.revision_selected][0]["settings"]
+        sessions = []
+        for label in settings.get("joint_sessions", []):  # subject/YYYY-MM-DD/NNN; not saved when there are none
+            subject, date, number = label.split("/")
+            sessions.append({"subject": subject, "date": date.replace("-", ""), "number": int(number)})
+        self.joint = {"batch": self.converted_batch(), "sessions": sessions} if sessions else None
+        self.show_joint()
+        self.fill_hemispheres()  # FOVs of the joint sessions too
+        values = {key: settings[key] for key in DEFAULT_SETTINGS if key not in ("joint_sessions", "force")}
+        self.set_map_fields({**values, "force": DEFAULT_SETTINGS["force"]})  # force: not saved in meta.json
+        shape, edges = settings["sparse_noise_shape"], settings["stimulus_edges_deg"]
+        self.stimulus["sparse_noise_shape"].setText(as_text((shape["rows"], shape["columns"])))
+        self.stimulus["stimulus_edges_deg"].setText(
+            as_text(tuple(edges[k] for k in ("left", "right", "bottom", "top"))))
 
     def detect_if_needed(self):
         """Detect the exporters to convert: always for a session not converted; for a converted one, only to export it
@@ -709,15 +786,22 @@ class App(QMainWindow):
 
     # %% Exporters of the selected session
     def show_found(self, found, message=""):
-        """Exporters detected for the session selected (None: not detected): its Suite2p runs in the 2P group, and
-        the groups of the exporters without data in the session greyed out; message: shown above the groups."""
+        """Exporters detected for the session selected (None: not detected): its Suite2p runs in the 2P group (the one
+        it was converted with selected; not detected: only that one listed), and the groups of the exporters without
+        data in the session greyed out; message: shown above the groups."""
         self.found = found
         self.detection.setText(message)
         self.detection.setVisible(bool(message))
         self.batch.clear()
+        converted_batch = self.converted_batch()
         if found and "MpciExporter" in found:
-            self.batch.addItems(found["MpciExporter"]["batch_list"])
-            self.batch.setCurrentText(found["MpciExporter"]["selected_batch"] or "")
+            batches = found["MpciExporter"]["batch_list"]
+            self.batch.addItems(batches)
+            self.batch.setCurrentText(converted_batch if converted_batch in batches
+                                      else found["MpciExporter"]["selected_batch"] or "")
+        elif found is None and converted_batch:
+            self.batch.addItem(converted_batch)
+            self.batch.setCurrentIndex(0)  # with a placeholder text, adding an item does not select it
         for name, group in self.exporter_groups.items():
             missing = found is not None and name not in found
             group.setTitle(EXPORTER_TITLES[name] + (" (no data in this session)" if missing else ""))
@@ -794,9 +878,12 @@ class App(QMainWindow):
         settings = self.map_settings()
         dialog = SettingsDialog(self, "RF-mapper settings",
                                 {key: settings[key] for key in DEFAULT_SETTINGS if key != "joint_sessions"}, "OK")
-        if not dialog.exec():
-            return
-        values = dialog.values()
+        if dialog.exec():
+            self.set_map_fields(dialog.values())
+
+    def set_map_fields(self, values):
+        """Set the RF-mapper settings: values has them all (but joint_sessions); the main ones and the hemispheres go
+        to the panel, the others are kept for the popup."""
         for key, field in self.map_fields.items():
             if isinstance(field, QComboBox):
                 field.setCurrentText(values[key])
@@ -848,7 +935,7 @@ class App(QMainWindow):
             if event["event"] == "batches":
                 self.batches[key] = event
             elif event["event"] == "error":
-                self.log.appendPlainText(f"ERROR (Joint map): {event['message']}")
+                self.append_log(f"ERROR (Joint map): {event['message']}")
 
         def on_finished(*_):
             self.batch_finder = None
@@ -939,7 +1026,7 @@ class App(QMainWindow):
                 self.bars[step].setRange(0, 1)
                 self.bars[step].setValue(0)
                 self.bars[step].setFormat("waiting")
-        self.log.appendPlainText(f"=== {' + '.join(steps)}: {self.session_path(self.session)}")
+        self.append_log(f"=== {' + '.join(steps)}: {self.session_path(self.session)}")
         self.job_item, self.job_steps = self.session_item, steps
         self.job = self.start_worker(job, self.on_job_event)
         self.job.finished.connect(self.on_job_finished)
@@ -980,7 +1067,7 @@ class App(QMainWindow):
 
     def on_job_event(self, event):
         if event["event"] == "error":
-            self.log.appendPlainText(f"ERROR: {event['message']}")
+            self.append_log(f"ERROR: {event['message']}")
         bar = self.bars.get(event.get("step"))
         if bar is None:  # Save plots: no bar, its output is in the log
             return
@@ -1005,7 +1092,7 @@ class App(QMainWindow):
 
     def on_job_finished(self, exit_code, exit_status):
         stopped = exit_status == QProcess.CrashExit
-        self.log.appendPlainText("=== stopped" if stopped else f"=== finished (exit code {exit_code})")
+        self.append_log("=== stopped" if stopped else f"=== finished (exit code {exit_code})")
         for step in set(self.job_steps) | self.job_started:  # a joint map may also have converted
             bar = self.bars.get(step)
             if bar is not None and (bar.maximum() == 0 or bar.value() < bar.maximum()):  # busy or unfinished
@@ -1021,9 +1108,26 @@ class App(QMainWindow):
             keep = self.revision_selected if self.revision_selected in runs else None
             self.fill_runs(max(runs) if runs and ("map" in self.job_steps or keep is None) else keep)
             self.fill_hemispheres()  # FOVs of a session just converted
+            if "convert" in self.job_steps:
+                self.conversion = self.conversion_record(self.session)  # the conversion just written
+            if self.revision_selected != keep:  # a new run selected: its settings in the fields
+                self.show_run()
             self.show_status()
         self.update_controls()
         self.update_viewer(reload=True)  # the ONE root changed: new FOVs, runs or plots
+
+    def append_log(self, text):
+        """Show text in the log and append it, with the time, to <ONE root>/.UIlogs/<YYYY-MM-DD>.log (one file per
+        day; ONE does not index the folder), so the output of the steps is kept after the app closes."""
+        self.log.appendPlainText(text)
+        now = datetime.now()
+        folder = Path(self.scanned["one_root"]) / ".UIlogs"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / f"{now:%Y-%m-%d}.log", "a", encoding="utf-8") as file:
+                file.write(f"{now:%H:%M:%S} {text}\n")
+        except OSError as error:  # e.g. ONE root not reachable: the log panel still shows the line
+            self.log.appendPlainText(f"(not saved to {folder}: {error})")
 
     def start_worker(self, job, on_event):
         """Run worker.py with job; its lines go to the log, its events ("@@ " lines) to on_event."""
@@ -1044,7 +1148,7 @@ class App(QMainWindow):
                 if line.startswith("@@ "):
                     on_event(json.loads(line[3:]))
                 elif line:
-                    self.log.appendPlainText(line)
+                    self.append_log(line)
 
         process.readyReadStandardOutput.connect(read)
         process.start(sys.executable, ["-u", str(WORKER)])
@@ -1062,6 +1166,9 @@ class App(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)  # light also when Windows is in dark mode
+    no_wheel_changes = NoWheelChanges(app)
+    app.installEventFilter(no_wheel_changes)
     window = App()
     window.resize(1600, 950)
     window.show()

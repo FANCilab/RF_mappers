@@ -93,5 +93,7 @@ python UIApp/app.py
 ```
 
 - The paths at the top left default to the lab NAS (raw and processed) and `./MOsRoot` (ONE root); change them there. The session tree lists the raw sessions (`<raw>/2P/<subject>/<YYYYMMDD>/<n>`); green ones are already converted into the ONE root.
-- Conversion and mapping run in a separate process (`UIApp/worker.py`, started with the same Python), so the app stays responsive and Stop ends them; their output goes to the log at the bottom left.
+- Conversion and mapping run in a separate process (`UIApp/worker.py`, started with the same Python), so the app stays responsive and Stop ends them; their output goes to the log at the bottom left, which is also saved, with the time of each line, in `<ONE root>/.UIlogs/<YYYY-MM-DD>.log`.
+- Selecting a converted session fills the converter fields with the settings it was converted with (OneConverter's record, `alf/_fanci_conversion.meta.json`); selecting an RF run fills the mapper fields, the hemispheres, the joint sessions and the sparse-noise shape and edges with those of the run (its `_ss_averageRFRun.meta.json`).
+- The app is always light, also when Windows is in dark mode. The mouse wheel scrolls the panels and never changes a setting (spin boxes and drop-downs change only by typing, clicking or the arrow keys).
 - Save plots writes the selected ROI's figures and the overlay figures (PNG and SVG) into a folder you choose, not into the ONE root.

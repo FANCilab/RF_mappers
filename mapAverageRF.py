@@ -443,6 +443,7 @@ def map_average_rf(one, session_path, settings):
                 "rois": f"{fov}/mpciROIs.mpciROITypes == 1",
                 "stimulus": ["alf/_ibl_passiveRFM.times", "raw_passive_data/_iblrig_RFMapStim.raw.bin"],
                 "wheel": "alf/_ibl_wheel" if running_regressor else None,
+                "conversion": "alf/_fanci_conversion.meta",  # how the session was converted (OneConverter's record)
                 # sessions fitted (this one first) and the samples each contributed, in this order in the fit
                 "sessions": [s.session_path_short() for s in sessions],
                 "samples": np.bincount(samples, minlength=len(sessions)).tolist(),
@@ -614,7 +615,8 @@ def map_average_rf(one, session_path, settings):
     Format: json
     Description: Metadata of one RF-mapping run.
     Keys: created (date and time of the run); inputs (datasets used, in this session and, with joint_sessions, in each
-    session listed in inputs sessions; samples: samples each session contributed to the fit); settings (all settings after defaults,
+    session listed in inputs sessions; conversion: the session's record of its conversion;
+    samples: samples each session contributed to the fit); settings (all settings after defaults,
     stimulus_edges_deg and sparse_noise_shape as named fields); rfDelays (seconds after each stimulus frame, one per
     maps delay); runLags (seconds, one per runningKernels column, null without the running regressor);
     stimulusCrop (hemisphere of the FOV, original stimulus columns and rows kept, edges of the kept area in degrees);

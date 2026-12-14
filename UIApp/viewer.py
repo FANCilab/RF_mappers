@@ -1,9 +1,10 @@
 """Middle and right of the RF-mapping app: the FOVs of a session and the RFs of the run selected.
 
 Middle: mean images of the FOVs ticked, side by side (named with the hemisphere they were mapped as), and under them
-their ROI masks, filtered (all, curated, significant, good): significant RFs coloured by RF centre (2D colour map), or
-with "Azimuth only" / "Elevation only" by the azimuth or elevation of the RF centre (colour bar pinned in the view),
-other ROIs gray. A click on either view selects a ROI.
+their ROI masks, filtered (all, curated, significant, good): ROIs not curated very light gray, curated ROIs gray,
+significant RFs as an outline and good RFs filled, both coloured by RF centre (2D colour map), or with "Azimuth only" /
+"Elevation only" by the azimuth or elevation of the RF centre (colour bar pinned in the view). A click on either view
+selects a ROI.
 Right, on the stimulus screen (azimuth > 0 contralateral: right-hemisphere FOVs mirrored, as in the saved plots):
 the selected ROI's RF, its stRF (RF over delays, one trace per stimulus square, as the saved stRF figures; also for a
 fitted ROI without a significant RF, then without Gaussian), the Gaussian coverage and the RF centres of the filtered
@@ -34,8 +35,9 @@ pg.setConfigOptions(imageAxisOrder="row-major", background="w", foreground="k", 
 
 GAP = 20  # pixels between FOV images side by side
 SELECTED = (255, 40, 40, 255)  # outline of the selected ROI
-GRAY = (150, 150, 150, 255)  # ROIs without a significant RF
-BACKGROUND = (225, 225, 225, 255)  # ROIs hidden by the filter: shown faintly, not clickable
+GRAY = (150, 150, 150, 255)  # curated ROIs without a significant RF (and the colour of a ROI without one)
+LIGHT_GRAY = (210, 210, 210, 255)  # ROIs not curated
+BACKGROUND = (238, 238, 238, 255)  # ROIs hidden by the filter: shown faintly, not clickable
 FILTERS = ("All ROIs", "Curated", "Significant", "Good")
 RF_COLORS = pg.ColorMap(np.linspace(0, 1, 256), (RF_MAP_COLORS(np.linspace(0, 1, 256)) * 255).astype(np.uint8))
 SCREEN_TITLES = ("RF", "stRF (RF over delays, one trace per square)", "Gaussian coverage", "RF centres")
@@ -55,6 +57,22 @@ def subfield_and_delay(maps, n, thresh_subfield):
     subfield = 2 if strengths[2] > thresh_subfield * max(strengths) else int(np.argmax(strengths))
     chosen = rf[..., subfield] * signs[subfield] if subfield < 2 else (rf[..., 0] * signs[0] + rf[..., 1] * signs[1]) / 2
     return subfield, signs, int(np.argmax(np.nanmax(chosen, axis=(0, 1))))
+
+
+def outline_pixels(pixels, shape):
+    """Which ROI pixels (roi, y, x) of an image of this shape are on their ROI's outline: those with a neighbour
+    outside the ROI, then those next to them (2 pixels thick, so it is still seen with the FOVs shown whole)."""
+    roi, y, x = pixels
+    height, width = shape
+    keys = (roi * height + y) * width + x  # each ROI pixel
+    edge, inside = np.zeros(len(roi), bool), keys
+    for _ in range(2):  # second pass: next to the first pass's edge pixels (no longer inside)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = y + dy, x + dx
+            edge |= ((ny < 0) | (ny >= height) | (nx < 0) | (nx >= width)
+                     | ~np.isin((roi * height + ny) * width + nx, inside))
+        inside = keys[~edge]
+    return edge
 
 
 class ColorBar(QWidget):
@@ -125,6 +143,7 @@ class Viewer(QObject):
         self.one_root = self.one = self.session_path = self.selected = None
         self.fovs, self.runs, self.fov_boxes, self.fov_labels = {}, {}, {}, []
         self.traces, self.computing = {}, set()  # model traces per (session, FOV, revision)
+        self.loaded_runs = {}  # runs of the session shown, per (signal, revision), as loaded (load_runs)
         self.middle, self.right = self.middle_panel(), self.right_panel()
         self.traces_ready.connect(self.on_traces)
         self.show(None, None)
@@ -254,9 +273,10 @@ class Viewer(QObject):
         other_session = session_path != self.session_path
         self.session_path = session_path
         if other_session:
-            self.selected, self.traces = None, {}
+            self.selected, self.traces, self.loaded_runs = None, {}, {}
         elif reload:  # traces that could not be rebuilt are tried again (e.g. a joint session converted since)
             self.traces = {key: result for key, result in self.traces.items() if not isinstance(result, str)}
+            self.loaded_runs = {}  # runs added or deleted (Export again, then a run of the same name)
         if other_session or reload:
             self.fovs = self.load_fovs()
             for box in self.fov_boxes.values():
@@ -272,18 +292,20 @@ class Viewer(QObject):
             return
 
         runs = []
-        if revision is not None:  # nothing of a run unless one is selected
-            try:
-                _, runs = load_runs(self.one, session_path, signal, revision)
-            except FileNotFoundError:
-                pass
+        if revision is not None:  # nothing of a run unless one is selected; read from disk the first time only
+            if (signal, revision) not in self.loaded_runs:
+                try:
+                    self.loaded_runs[signal, revision] = load_runs(self.one, session_path, signal, revision)[1]
+                except FileNotFoundError:
+                    self.loaded_runs[signal, revision] = []
+            runs = self.loaded_runs[signal, revision]
         self.load_runs(runs)
         if self.selected is None or self.selected[0] not in self.fovs:
             self.selected = self.default_roi()
         self.show_fovs()
 
     def load_fovs(self):
-        """Mean image (0-1), ROI pixels (roi, y, x) and curated ROIs of each FOV of the session."""
+        """Mean image (0-1), ROI pixels (roi, y, x), curated ROIs and outline pixels of each FOV of the session."""
         if self.one is None or self.session_path is None:
             return {}
         try:
@@ -293,7 +315,8 @@ class Viewer(QObject):
         fovs = {}
         for fov in collections:
             image, rois = load_fov_image(self.one, self.session_path, fov)
-            fovs[fov] = {"image": image, "pixels": rois["masks"].coords, "curated": rois["mpciROITypes"] == 1}
+            fovs[fov] = {"image": image, "pixels": rois["masks"].coords, "curated": rois["mpciROITypes"] == 1,
+                         "edge": outline_pixels(rois["masks"].coords, image.shape)}  # outline of significant RFs
         return fovs
 
     def load_runs(self, runs):
@@ -405,7 +428,8 @@ class Viewer(QObject):
         self.show_fovs()
 
     def show_fovs(self):
-        """Mean images and ROIs of the FOVs ticked, side by side; ROIs numbered across them (global index)."""
+        """Mean images and ROIs of the FOVs ticked, side by side; ROIs numbered across them (global index). The views
+        are reset to the whole images only when these change (session, FOVs ticked), not for another run."""
         self.shown_fovs = [fov for fov, box in self.fov_boxes.items() if box.isChecked()]
         shapes = [self.fovs[fov]["image"].shape for fov in self.shown_fovs]
         image = np.ones((max(h for h, _ in shapes), sum(w for _, w in shapes) + GAP * (len(shapes) - 1)))
@@ -432,9 +456,13 @@ class Viewer(QObject):
         self.mean_image.setImage(image, levels=(0, 1))
         self.pixels = np.hstack(pixels)  # (global roi, y, x) of every ROI pixel
         self.labels = np.full(image.shape, -1)  # clickable ROI (global) under each pixel, set by apply_filter
+        self.edge = np.concatenate([self.fovs[fov]["edge"] for fov in self.shown_fovs])  # outlines, as pixels
         self.owner_fov, self.owner_roi = np.array(owner_fov), np.concatenate(owner_roi)
         self.curated = np.concatenate([self.fovs[fov]["curated"] for fov in self.shown_fovs])
-        self.image_view.autoRange()
+        layout = (self.session_path, self.shown_fovs, shapes)
+        if layout != getattr(self, "layout", None):  # other images side by side: view them whole; else (another run
+            self.layout = layout                     # of the session) the zoom and pan stay
+            self.image_view.autoRange()
         self.update_colors()  # and the ROI masks, filtered
         self.select(self.selected)
 
@@ -448,10 +476,15 @@ class Viewer(QObject):
             self.update_colors()
 
     def update_colors(self):
-        """ROI colours of the FOVs shown for the colour mode, its colour bar, then the ROI masks."""
+        """ROI colours of the FOVs shown for the colour mode (and which ROIs have a significant and a good RF in the
+        run), its colour bar, then the ROI masks."""
         self.colors = np.concatenate([self.runs[fov]["colors"][self.color_mode] if fov in self.runs else
                                       np.tile(np.array(GRAY, np.uint8), (len(self.fovs[fov]["curated"]), 1))
                                       for fov in self.shown_fovs])
+        none = {fov: np.zeros_like(self.fovs[fov]["curated"]) for fov in self.shown_fovs}
+        self.significant, self.good = (np.concatenate([self.runs[fov][key] if fov in self.runs else none[fov]
+                                                       for fov in self.shown_fovs])
+                                       for key in ("roi_significant", "roi_good"))
         if self.color_mode == "centre" or not self.runs:
             self.color_bar.hide()
         else:
@@ -468,18 +501,25 @@ class Viewer(QObject):
                 "Significant": run["roi_significant"] if run else none, "Good": run["roi_good"] if run else none}[name]
 
     def apply_filter(self):
-        """ROI masks: the ROIs hidden by the filter as faint background, the ROIs shown in colour on top of them,
-        curated ones on top. Only the ROIs shown are clickable, so where ROIs overlap a click picks the top one."""
+        """ROI masks: the ROIs hidden by the filter as faint background; the ROIs shown on top of them by kind, each
+        kind on top of the one before: not curated very light gray, curated gray, significant RF a coloured outline
+        (its inner edge pixels, found once per FOV when the session is loaded), good RF filled in colour. Only the ROIs shown are clickable (an outlined ROI also
+        inside its outline), so where ROIs overlap a click picks the top one."""
         if not self.shown_fovs:
             return
         self.shown = np.concatenate([self.filtered(fov) for fov in self.shown_fovs])
+        kind = np.select([~self.shown, self.good, self.significant, self.curated], [0, 4, 3, 2], 1)  # per ROI
         roi, y, x = self.pixels
-        order = np.argsort(np.where(self.shown[roi], 1 + self.curated[roi], 0), kind="stable")  # painted last: on top
-        roi, y, x = roi[order], y[order], x[order]
-        shown = self.shown[roi]
+        order = np.argsort(kind[roi], kind="stable")  # painted last: on top
+        roi, y, x, edge = roi[order], y[order], x[order], self.edge[order]
+        pixel_kind = kind[roi]
+        colors = np.select([pixel_kind[:, None] == k for k in (0, 1, 2)],
+                           [np.array(c, np.uint8) for c in (BACKGROUND, LIGHT_GRAY, GRAY)], self.colors[roi])
+        painted = (pixel_kind != 3) | edge  # significant RFs: outline only
         layer = np.zeros((*self.labels.shape, 4), np.uint8)
-        layer[y, x] = np.where(shown[:, None], self.colors[roi], np.array(BACKGROUND, np.uint8))
+        layer[y[painted], x[painted]] = colors[painted]
         self.roi_layer.setImage(layer, levels=(0, 255))
+        shown = pixel_kind > 0
         self.labels[:] = -1
         self.labels[y[shown], x[shown]] = roi[shown]
         self.plot_population()
