@@ -8,18 +8,18 @@ from pylops import MatrixMult
 from pyproximal import L1, Quadratic
 from pyproximal.optimization.primal import ProximalGradient
 from scipy.interpolate import RegularGridInterpolator
-from scipy.ndimage import convolve1d
 from scipy.optimize import least_squares
+from scipy.signal import lfilter
 
 
 def gaussian_smooth(traces, sigma):
-    """Gaussian smoothing along time (sigma in samples, kernel +-4 sigma), ignoring NaNs."""
-    half_width = ceil(4 * sigma)
-    kernel = np.exp(-0.5 * (np.arange(-half_width, half_width + 1) / sigma) ** 2)
+    """Causal Gaussian smoothing along time, ignoring NaNs: each sample becomes the weighted mean of itself and the
+    samples up to 4 sigma before it, with half-Gaussian weights (sigma in samples), so no activity is moved earlier."""
+    kernel = np.exp(-0.5 * (np.arange(ceil(4 * sigma) + 1) / sigma) ** 2)
     kernel /= kernel.sum()
     valid = np.isfinite(traces)
-    numerator = convolve1d(np.where(valid, traces, 0), kernel, axis=0, mode="constant")
-    denominator = convolve1d(valid.astype(float), kernel, axis=0, mode="constant")
+    numerator = lfilter(kernel, 1, np.where(valid, traces, 0), axis=0)
+    denominator = lfilter(kernel, 1, valid.astype(float), axis=0)
     return np.divide(numerator, denominator, out=np.full_like(numerator, np.nan), where=denominator > 0)
 
 
