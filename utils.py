@@ -49,9 +49,14 @@ def estimate_neuropil_lfr(F, Fneu, n_bins=20, neuropil_range=(10, 90), cell_perc
     return corrected
 
 
-def interp_columns(x, traces, xq):
-    """Linearly interpolate each column of traces at xq; NaN outside x."""
-    return np.column_stack([np.interp(xq, x, col, left=np.nan, right=np.nan) for col in traces.T])
+def interp_columns(x, traces, xq, delays=0):
+    """Linearly interpolate each column of traces at xq; NaN outside its samples.
+
+    Column n was sampled at x + delays[n]; one number is the delay of every column.
+    """
+    delays = np.broadcast_to(delays, traces.shape[1])
+    return np.column_stack([np.interp(xq, x + delay, col, left=np.nan, right=np.nan)
+                            for delay, col in zip(delays, traces.T)])
 
 
 def make_lambda_matrix(dims, smooth_per_dim):

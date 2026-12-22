@@ -231,12 +231,15 @@ def map_average_rf(one, session_path, settings):
         roi_index = np.flatnonzero((rois.mpciROITypes == 1) & np.all(
             [mpci.ROIActivityF.any(0) if signal == "traces" else True for mpci in mpcis], 0))
         n_neurons = len(roi_index)
+        # Only multi-plane sessions have the scan delay of each pixel and plane, mpciStack.timeshift (used in step 2c).
+        has_timeshift = [bool(one.list_datasets(s, "mpciStack.timeshift.npy", collection=fov)) for s in sessions]
         print(f"{fov}: {n_neurons} neurons ({signal}, running regressor {'on' if running_regressor else 'off'}, "
               f"L1 {'on' if l1_enabled else 'off'}" + (f", {len(sessions)} sessions)" if len(sessions) > 1 else ")"))
 
         # b-d per session, then stacked: samples of the first session, then of each joint session.
         z_parts, design_parts, run_parts, valid_parts = [], [], [], []
-        for mpci, t_stim, (toeplitz, t_toeplitz), running in zip(mpcis, t_stims, designs, runnings):
+        for s, mpci, t_stim, (toeplitz, t_toeplitz), running, multi_plane in zip(
+                sessions, mpcis, t_stims, designs, runnings, has_timeshift):
             if signal == "traces":
                 # b. Smooth F and Fneu, then LFR neuropil correction.
                 F = gaussian_smooth(mpci.ROIActivityF[:, roi_index].astype(float), smoothing_sigma)
@@ -253,8 +256,16 @@ def map_average_rf(one, session_path, settings):
                     ca_traces = gaussian_smooth(ca_traces, deconv_smoothing_sigma)
 
             # c. Crop to the stimulus period plus padding, sample at stimulus times, z-score.
+            # Multi-plane: mpci.times is the start of each volume; each ROI was scanned later, by the delay of its
+            # plane and line. Single plane: every ROI is timed at mpci.times.
+            if multi_plane:
+                timeshift = one.load_dataset(s, "mpciStack.timeshift.npy", collection=fov)  # [y, x, plane], s
+                roi_y, roi_x, roi_z = one.load_dataset(s, "mpciROIs.stackPos.npy", collection=fov)[roi_index].T
+                roi_delays = timeshift[roi_y, roi_x, roi_z]
+            else:
+                roi_delays = 0
             in_window = (mpci.times > t_stim[0] - padding) & (mpci.times < t_stim[-1] + padding)
-            ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
+            ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz, roi_delays)
             z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
 
             # d. Drop samples where every neuron is NaN.
@@ -440,6 +451,7 @@ def map_average_rf(one, session_path, settings):
                 "activity": [f"{fov}/mpci.{a}" for a in (("ROIActivityF", "ROINeuropilActivityF")
                                                          if signal == "traces" else ("ROIActivityDeconvolved",))],
                 "times": f"{fov}/mpci.times",
+                "timeshift": f"{fov}/mpciStack.timeshift" if any(has_timeshift) else None,  # multi-plane sessions only
                 "rois": f"{fov}/mpciROIs.mpciROITypes == 1",
                 "stimulus": ["alf/_ibl_passiveRFM.times", "raw_passive_data/_iblrig_RFMapStim.raw.bin"],
                 "wheel": "alf/_ibl_wheel" if running_regressor else None,
