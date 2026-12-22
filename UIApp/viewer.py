@@ -1,10 +1,10 @@
 """Middle and right of the RF-mapping app: the FOVs of a session and the RFs of the run selected.
 
 Middle: mean images of the FOVs ticked, side by side (named with the hemisphere they were mapped as), and under them
-their ROI masks, filtered (all, curated, significant, good): ROIs not curated very light gray, curated ROIs gray,
-significant RFs as an outline and good RFs filled, both coloured by RF centre (2D colour map), or with "Azimuth only" /
-"Elevation only" by the azimuth or elevation of the RF centre (colour bar pinned in the view). A click on either view
-selects a ROI.
+their ROI masks (a FOV with several z-planes shows one, chosen under its tick box, and only the ROIs of that plane),
+filtered (all, curated, significant, good): ROIs not curated very light gray, curated ROIs gray, significant RFs as an
+outline and good RFs filled, both coloured by RF centre (2D colour map), or with "Azimuth only" / "Elevation only" by
+the azimuth or elevation of the RF centre (colour bar pinned in the view). A click on either view selects a ROI.
 Right, on the stimulus screen (azimuth > 0 contralateral: right-hemisphere FOVs mirrored, as in the saved plots):
 the selected ROI's RF, its stRF (RF over delays, one trace per stimulus square, as the saved stRF figures; also for a
 fitted ROI without a significant RF, then without Gaussian), the Gaussian coverage and the RF centres of the filtered
@@ -24,8 +24,8 @@ from one.api import One
 from pycolormap_2d import ColorMap2DBremm
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QHBoxLayout, QLabel, QPushButton, QSplitter, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QHBoxLayout, QLabel, QPushButton, QRadioButton, QSplitter,
+                               QVBoxLayout, QWidget)
 from scipy import ndimage
 
 from single_session_plots import (AZIMUTH_LABEL, POSITION_COLORS, RF_MAP_COLORS, SUBFIELD_NAMES, chosen_rf,
@@ -142,6 +142,8 @@ class Viewer(QObject):
         super().__init__()
         self.one_root = self.one = self.session_path = self.selected = None
         self.fovs, self.runs, self.fov_boxes, self.fov_labels = {}, {}, {}, []
+        self.planes = {}  # z-plane shown of each FOV
+        self.fov_panels, self.plane_rows, self.plane_buttons = [], {}, {}  # see fov_panel
         self.traces, self.computing = {}, set()  # model traces per (session, FOV, revision)
         self.loaded_runs = {}  # runs of the session shown, per (signal, revision), as loaded (load_runs)
         self.middle, self.right = self.middle_panel(), self.right_panel()
@@ -156,7 +158,7 @@ class Viewer(QObject):
         self.roi_view.setYLink(self.image_view)
 
         self.fov_row = QHBoxLayout()
-        self.fov_row.addWidget(QLabel("FOVs:"))
+        self.fov_row.addWidget(QLabel("FOVs:"), alignment=Qt.AlignTop)
         self.fov_row.addStretch()
 
         self.filters = QButtonGroup(exclusive=True)
@@ -186,6 +188,28 @@ class Viewer(QObject):
         split.addWidget(top)
         split.addWidget(bottom)
         return split
+
+    def fov_panel(self, fov):
+        """Tick box of a FOV and, under it if the FOV has several z-planes, the buttons choosing the plane shown."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 12, 0)
+        box = self.fov_boxes[fov] = QCheckBox(fov.split("/")[-1], checked=True)
+        box.clicked.connect(lambda _: self.on_fov_box(box))
+        layout.addWidget(box)
+        n_planes = self.fovs[fov]["images"].shape[2]
+        if n_planes > 1:
+            row = self.plane_rows[fov] = QWidget()  # shown only while the FOV is ticked
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(QLabel("Plane:"))
+            self.plane_buttons[fov] = [QRadioButton(str(plane)) for plane in range(n_planes)]
+            for plane, button in enumerate(self.plane_buttons[fov]):
+                button.clicked.connect(lambda _, plane=plane: self.on_plane(fov, plane))
+                row_layout.addWidget(button)
+            layout.addWidget(row)
+        layout.addStretch()
+        return panel
 
     def image_plot(self):
         """Image view (y down, no axes) with an image and the selected-ROI outline on top; a click selects a ROI."""
@@ -279,14 +303,15 @@ class Viewer(QObject):
             self.loaded_runs = {}  # runs added or deleted (Export again, then a run of the same name)
         if other_session or reload:
             self.fovs = self.load_fovs()
-            for box in self.fov_boxes.values():
-                self.fov_row.removeWidget(box)
-                box.deleteLater()
-            self.fov_boxes = {}
-            for i, fov in enumerate(self.fovs):
-                box = self.fov_boxes[fov] = QCheckBox(fov.split("/")[-1], checked=True)
-                box.clicked.connect(lambda _, box=box: self.on_fov_box(box))
-                self.fov_row.insertWidget(1 + i, box)
+            planes = {} if other_session else self.planes  # the same session keeps the planes shown
+            self.planes = {fov: min(planes.get(fov, 0), data["images"].shape[2] - 1) for fov, data in self.fovs.items()}
+            for panel in self.fov_panels:
+                self.fov_row.removeWidget(panel)
+                panel.deleteLater()
+            self.fov_boxes, self.plane_rows, self.plane_buttons = {}, {}, {}
+            self.fov_panels = [self.fov_panel(fov) for fov in self.fovs]
+            for i, panel in enumerate(self.fov_panels):
+                self.fov_row.insertWidget(1 + i, panel)
         if not self.fovs:
             self.clear()
             return
@@ -302,10 +327,14 @@ class Viewer(QObject):
         self.load_runs(runs)
         if self.selected is None or self.selected[0] not in self.fovs:
             self.selected = self.default_roi()
+            if self.selected:  # show its plane
+                fov, roi = self.selected
+                self.planes[fov] = int(self.fovs[fov]["roi_planes"][roi])
         self.show_fovs()
 
     def load_fovs(self):
-        """Mean image (0-1), ROI pixels (roi, y, x), curated ROIs and outline pixels of each FOV of the session."""
+        """Mean image of each z-plane (0-1), ROI pixels (roi, y, x), plane of each ROI, curated ROIs and outline pixels
+        of each FOV of the session."""
         if self.one is None or self.session_path is None:
             return {}
         try:
@@ -314,9 +343,11 @@ class Viewer(QObject):
             return {}
         fovs = {}
         for fov in collections:
-            image, rois = load_fov_image(self.one, self.session_path, fov)
-            fovs[fov] = {"image": image, "pixels": rois["masks"].coords, "curated": rois["mpciROITypes"] == 1,
-                         "edge": outline_pixels(rois["masks"].coords, image.shape)}  # outline of significant RFs
+            images, rois, roi_planes = load_fov_image(self.one, self.session_path, fov)
+            fovs[fov] = {"images": images, "pixels": rois["masks"].coords, "roi_planes": roi_planes,
+                         "curated": rois["mpciROITypes"] == 1,
+                         # outline of significant RFs
+                         "edge": outline_pixels(rois["masks"].coords, images.shape[:2])}
         return fovs
 
     def load_runs(self, runs):
@@ -427,25 +458,39 @@ class Viewer(QObject):
             return
         self.show_fovs()
 
+    def on_plane(self, fov, plane):
+        self.planes[fov] = plane
+        self.show_fovs()
+
+    def in_plane(self, fov):
+        """ROIs of a FOV in the z-plane shown."""
+        return self.fovs[fov]["roi_planes"] == self.planes[fov]
+
     def show_fovs(self):
-        """Mean images and ROIs of the FOVs ticked, side by side; ROIs numbered across them (global index). The views
-        are reset to the whole images only when these change (session, FOVs ticked), not for another run."""
+        """Mean images and ROIs of the FOVs ticked, side by side, each in the z-plane chosen; ROIs numbered across them
+        (global index, all planes). The views are reset to the whole images only when these change (session, FOVs
+        ticked), not for another run or plane."""
         self.shown_fovs = [fov for fov, box in self.fov_boxes.items() if box.isChecked()]
-        shapes = [self.fovs[fov]["image"].shape for fov in self.shown_fovs]
+        for fov, row in self.plane_rows.items():
+            row.setVisible(fov in self.shown_fovs)
+            self.plane_buttons[fov][self.planes[fov]].setChecked(True)
+        shapes = [self.fovs[fov]["images"].shape[:2] for fov in self.shown_fovs]
         image = np.ones((max(h for h, _ in shapes), sum(w for _, w in shapes) + GAP * (len(shapes) - 1)))
         for label in self.fov_labels:
             self.image_view.removeItem(label)
-        self.fov_labels, self.placement, pixels, owner_fov, owner_roi = [], {}, [], [], []
+        self.fov_labels, self.placement, pixels, edges, owner_fov, owner_roi = [], {}, [], [], [], []
         x0 = offset = 0
         for fov, (h, w) in zip(self.shown_fovs, shapes):
-            image[:h, x0:x0 + w] = self.fovs[fov]["image"]
-            roi, y, x = self.fovs[fov]["pixels"]
+            image[:h, x0:x0 + w] = self.fovs[fov]["images"][:, :, self.planes[fov]]
+            in_plane = self.in_plane(fov)[self.fovs[fov]["pixels"][0]]  # only the ROIs of the plane shown
+            roi, y, x = self.fovs[fov]["pixels"][:, in_plane]
             pixels.append(np.vstack([roi + offset, y, x + x0]))
+            edges.append(self.fovs[fov]["edge"][in_plane])
             n_rois = len(self.fovs[fov]["curated"])
             owner_fov += [fov] * n_rois
             owner_roi.append(np.arange(n_rois))
             self.placement[fov] = x0, offset
-            name = fov.split("/")[-1]
+            name = self.fov_name(fov, self.planes[fov])
             if fov in self.runs:
                 name += " " + self.runs[fov]["meta"]["stimulusCrop"]["hemisphere"]  # as mapped (meta.json)
             label = pg.TextItem(name, color="k", anchor=(0, 1))
@@ -456,7 +501,7 @@ class Viewer(QObject):
         self.mean_image.setImage(image, levels=(0, 1))
         self.pixels = np.hstack(pixels)  # (global roi, y, x) of every ROI pixel
         self.labels = np.full(image.shape, -1)  # clickable ROI (global) under each pixel, set by apply_filter
-        self.edge = np.concatenate([self.fovs[fov]["edge"] for fov in self.shown_fovs])  # outlines, as pixels
+        self.edge = np.concatenate(edges)  # outlines, as pixels
         self.owner_fov, self.owner_roi = np.array(owner_fov), np.concatenate(owner_roi)
         self.curated = np.concatenate([self.fovs[fov]["curated"] for fov in self.shown_fovs])
         layout = (self.session_path, self.shown_fovs, shapes)
@@ -465,6 +510,11 @@ class Viewer(QObject):
             self.image_view.autoRange()
         self.update_colors()  # and the ROI masks, filtered
         self.select(self.selected)
+
+    def fov_name(self, fov, plane):
+        """"FOV_00", with the z-plane if the FOV has several: "FOV_00 plane 2"."""
+        name = fov.split("/")[-1]
+        return f"{name} plane {plane}" if self.fovs[fov]["images"].shape[2] > 1 else name
 
     def on_position_box(self, coordinate, on):
         """Azimuth only / Elevation only: at most one ticked; none ticked colours by RF centre."""
@@ -494,11 +544,12 @@ class Viewer(QObject):
         self.apply_filter()
 
     def filtered(self, fov):
-        """ROIs of a FOV passing the filter."""
+        """ROIs of a FOV passing the filter, in the z-plane shown."""
         name, run = self.filters.checkedButton().text(), self.runs.get(fov)
         none = np.zeros_like(self.fovs[fov]["curated"])
-        return {"All ROIs": np.ones_like(none), "Curated": self.fovs[fov]["curated"],
-                "Significant": run["roi_significant"] if run else none, "Good": run["roi_good"] if run else none}[name]
+        return self.in_plane(fov) & {
+            "All ROIs": np.ones_like(none), "Curated": self.fovs[fov]["curated"],
+            "Significant": run["roi_significant"] if run else none, "Good": run["roi_good"] if run else none}[name]
 
     def apply_filter(self):
         """ROI masks: the ROIs hidden by the filter as faint background; the ROIs shown on top of them by kind, each
@@ -599,7 +650,7 @@ class Viewer(QObject):
             return
         fov, roi = self.selected
         run = self.runs.get(fov)
-        name = f"{fov.split('/')[-1]} ROI {roi}"
+        name = f"{self.fov_name(fov, self.fovs[fov]['roi_planes'][roi])} ROI {roi}"
         n = run["neuron"][roi] if run else -1
         if run is None or n < 0:
             self.roi_info.setText(f"{name} ({'no RF run' if run is None else 'not fitted'})")

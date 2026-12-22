@@ -4,6 +4,7 @@ plot_session: plots of one RF-mapping run, each FOV on its own and all FOVs pool
 ALF datasets _ss_averageRFFigure.<figure>.png and .svg, in
 alf/FOV_XX/average_rf/figures/#<revision of the FOV's run>#/ and
 alf/average_rf/figures/#<newest revision among the FOVs>#/ (all FOVs pooled).
+Multi-plane sessions: one figure of each overlay per z-plane, with the ROIs of that plane, e.g. rfRoiOverlayPlane2.
 """
 import shutil
 from math import ceil, floor
@@ -173,12 +174,23 @@ def figure_folder(collection, revision):
 
 
 def load_fov_image(one, session_path, fov):
-    """Mean image of a FOV scaled to 0-1 (20th to 99.8th percentile), and its mpciROIs masks and types."""
-    image = one.load_dataset(session_path, "mpciMeanImage.images.npy", collection=fov, check_hash=False)[:, :, 0, 0]
-    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute=["masks", "mpciROITypes"],
+    """Mean images of a FOV [y, x, z-plane], each plane scaled to 0-1 (20th to 99.8th percentile); its mpciROIs masks
+    and types; and the z-plane of each ROI."""
+    images = one.load_dataset(session_path, "mpciMeanImage.images.npy", collection=fov, check_hash=False)[..., 0]
+    rois = one.load_object(session_path, "mpciROIs", collection=fov, attribute=["masks", "mpciROITypes", "stackPos"],
                            check_hash=False)
-    low, high = np.percentile(image, [20, 99.8])
-    return np.clip((image - low) / (high - low), 0, 1), rois
+    low, high = np.percentile(images, [20, 99.8], axis=(0, 1))
+    # Single plane: 0, as Z of stackPos was the FOV number in sessions converted before multi-plane sessions existed.
+    roi_planes = rois["stackPos"][:, 2] if images.shape[2] > 1 else np.zeros(len(rois["mpciROITypes"]), int)
+    return np.clip((images - low) / (high - low), 0, 1), rois, roi_planes
+
+
+def z_planes(images):
+    """(z-plane, text for the title, suffix of the file name) of each overlay figure of a FOV's mean images
+    [y, x, z-plane]; no text and suffix with a single plane."""
+    if images.shape[2] == 1:
+        return [(0, "", "")]
+    return [(plane, f" plane {plane}", f"Plane{plane}") for plane in range(images.shape[2])]
 
 
 def plot_session(one, session_path, settings):
@@ -256,18 +268,24 @@ def plot_session(one, session_path, settings):
         if settings["peak_time_courses"] and good_ranked:
             plot_peak_time_courses(folder, title, good_ranked[:5], rf, maps, gauss, edges, meta)
         if settings["roi_overlays"] or settings["rf_roi_overlay"] or settings["rf_position_overlays"]:
-            r["image"], r["rois"] = image, rois = load_fov_image(one, session_path, fov)  # also pooled below
-            if settings["roi_overlays"]:
-                plot_roi_overlays(folder, title, image, rois["masks"], rois["mpciROITypes"])
-            if settings["rf_roi_overlay"]:
-                for good_only in (False, True):
-                    plot_rf_roi_overlay(folder, title, image, rois["masks"], rf["mpciROIs"], gauss, significant,
-                                        good, edges, azimuth_limits, good_only)
-            if settings["rf_position_overlays"]:
-                for coordinate in ("azimuth", "elevation"):
+            r["images"], r["rois"], r["roi_planes"] = load_fov_image(one, session_path, fov)  # also pooled below
+            masks, roi_types, roi_index = r["rois"]["masks"], r["rois"]["mpciROITypes"], rf["mpciROIs"]
+            for plane, plane_title, suffix in z_planes(r["images"]):
+                image, in_plane = r["images"][:, :, plane], r["roi_planes"] == plane
+                if settings["roi_overlays"]:
+                    plot_roi_overlays(folder, title + plane_title, image, masks, np.flatnonzero(in_plane),
+                                      np.flatnonzero(in_plane & (roi_types == 1)), suffix)
+                plane_rfs = significant & in_plane[roi_index], good & in_plane[roi_index]
+                if settings["rf_roi_overlay"]:
                     for good_only in (False, True):
-                        plot_rf_position_overlay(folder, title, image, rois["masks"], rf["mpciROIs"], gauss,
-                                                 significant, good, edges, azimuth_limits, coordinate, good_only)
+                        plot_rf_roi_overlay(folder, title + plane_title, image, masks, roi_index, gauss, *plane_rfs,
+                                            edges, azimuth_limits, good_only, suffix=suffix)
+                if settings["rf_position_overlays"]:
+                    for coordinate in ("azimuth", "elevation"):
+                        for good_only in (False, True):
+                            plot_rf_position_overlay(folder, title + plane_title, image, masks, roi_index, gauss,
+                                                     *plane_rfs, edges, azimuth_limits, coordinate, good_only,
+                                                     suffix=suffix)
         plot_folders[fov] = folder
 
     # %% All FOVs pooled
@@ -296,35 +314,39 @@ def plot_session(one, session_path, settings):
         plot_ev_lines(folder, title, np.concatenate([r["ev_all"] for r in runs]), is_significant, p_threshold)
     if settings["roi_overlays"] or settings["rf_roi_overlay"] or settings["rf_position_overlays"]:
         # Mean images side by side; ROI masks and indices shifted to match.
-        fov_labels, roi_offsets, coords, weights, roi_types = [], [], [], [], []
+        fov_labels, roi_offsets, coords, weights = [], [], [], []
         x_offset, roi_offset = 0, 0
         for r in runs:
-            fov_labels.append((x_offset, r["image"].shape[1], r["name"]))
+            fov_labels.append((x_offset, r["images"].shape[1], r["name"]))
             roi_offsets.append(roi_offset)
             coords.append(r["rois"]["masks"].coords + np.array([[roi_offset], [0], [x_offset]]))
             weights.append(r["rois"]["masks"].data)
-            roi_types.append(r["rois"]["mpciROITypes"])
-            x_offset += r["image"].shape[1]
+            x_offset += r["images"].shape[1]
             roi_offset += len(r["rois"]["mpciROITypes"])
-        height = max(r["image"].shape[0] for r in runs)
-        mosaic = np.zeros((height, x_offset))
-        for r, (x, width, _) in zip(runs, fov_labels):
-            mosaic[:r["image"].shape[0], x:x + width] = r["image"]
+        height = max(r["images"].shape[0] for r in runs)
         masks = sparse.COO(np.hstack(coords), np.concatenate(weights), shape=(roi_offset, height, x_offset))
         figsize = (min(24, 4 + 8 * x_offset / height), 8)
-        if settings["roi_overlays"]:
-            plot_neuron_overlays(folder, title, mosaic, masks, np.flatnonzero(np.concatenate(roi_types) == 1),
-                                 fov_labels, figsize)
+        roi_types = np.concatenate([r["rois"]["mpciROITypes"] for r in runs])
+        roi_planes = np.concatenate([r["roi_planes"] for r in runs])
         roi_index = np.concatenate([r["rf"]["mpciROIs"] + offset for r, offset in zip(runs, roi_offsets)])
-        if settings["rf_roi_overlay"]:
-            for good_only in (False, True):
-                plot_rf_roi_overlay(folder, title, mosaic, masks, roi_index, gauss, significant, good, edges,
-                                    azimuth_limits, good_only, fov_labels, figsize)
-        if settings["rf_position_overlays"]:
-            for coordinate in ("azimuth", "elevation"):
+        for plane, plane_title, suffix in z_planes(runs[0]["images"]):  # every FOV of a session has the same planes
+            mosaic, in_plane = np.zeros((height, x_offset)), roi_planes == plane
+            for r, (x, width, _) in zip(runs, fov_labels):
+                mosaic[:r["images"].shape[0], x:x + width] = r["images"][:, :, plane]
+            if settings["roi_overlays"]:
+                plot_neuron_overlays(folder, title + plane_title, mosaic, masks,
+                                     np.flatnonzero(in_plane & (roi_types == 1)), fov_labels, figsize, suffix)
+            plane_rfs = significant & in_plane[roi_index], good & in_plane[roi_index]
+            if settings["rf_roi_overlay"]:
                 for good_only in (False, True):
-                    plot_rf_position_overlay(folder, title, mosaic, masks, roi_index, gauss, significant, good,
-                                             edges, azimuth_limits, coordinate, good_only, fov_labels)
+                    plot_rf_roi_overlay(folder, title + plane_title, mosaic, masks, roi_index, gauss, *plane_rfs,
+                                        edges, azimuth_limits, good_only, fov_labels, figsize, suffix)
+            if settings["rf_position_overlays"]:
+                for coordinate in ("azimuth", "elevation"):
+                    for good_only in (False, True):
+                        plot_rf_position_overlay(folder, title + plane_title, mosaic, masks, roi_index, gauss,
+                                                 *plane_rfs, edges, azimuth_limits, coordinate, good_only,
+                                                 fov_labels, suffix)
     plot_folders["session"] = folder
 
     # Figures inside the session: re-index the ONE root so One instances created from now on find them; `one` reloads
@@ -655,8 +677,15 @@ def model_traces(one, session_path, fov, rf, meta):
             ca_traces = mpci.ROIActivityDeconvolved[:, roi_index].astype(float)
             if run["deconv_smoothing_sigma"]:
                 ca_traces = gaussian_smooth(ca_traces, run["deconv_smoothing_sigma"])
+        # Multi-plane: each ROI timed by its own plane and line, if the run was (runs made before that have no entry)
+        roi_delays = 0
+        if meta["inputs"].get("timeshift"):
+            timeshift = one.load_dataset(s, "mpciStack.timeshift.npy", collection=fov, check_hash=False)
+            roi_y, roi_x, roi_z = one.load_dataset(s, "mpciROIs.stackPos.npy", collection=fov,
+                                                   check_hash=False)[roi_index].T
+            roi_delays = timeshift[roi_y, roi_x, roi_z]
         in_window = (mpci.times > t_stim[0] - run["padding"]) & (mpci.times < t_stim[-1] + run["padding"])
-        ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz)
+        ca_traces = interp_columns(mpci.times[in_window], ca_traces[in_window], t_toeplitz, roi_delays)
         z_traces = (ca_traces - np.nanmean(ca_traces, 0)) / np.nanstd(ca_traces, 0, ddof=1)
         valid = ~np.isnan(z_traces).all(1)
         z_parts.append(z_traces[valid])
@@ -745,11 +774,11 @@ def roi_pixels(masks, roi):
     return masks.coords[1][in_roi], masks.coords[2][in_roi]
 
 
-def plot_roi_overlays(folder, title, image, masks, roi_types):
-    """7. All ROIs and the curated neurons (mpciROITypes == 1) in green on the mean image."""
+def plot_roi_overlays(folder, title, image, masks, all_rois, neurons, suffix=""):
+    """7. All ROIs and the curated neurons (mpciROITypes == 1) in green on the mean image. suffix: added to the name
+    of the saved figure, as in the other overlays (see z_planes)."""
     fig = Figure(figsize=(16, 8), layout="constrained")
-    for ax, (name, rois) in zip(fig.subplots(1, 2), [("All ROIs", np.arange(len(roi_types))),
-                                                       ("Neurons", np.flatnonzero(roi_types == 1))]):
+    for ax, (name, rois) in zip(fig.subplots(1, 2), [("All ROIs", all_rois), ("Neurons", neurons)]):
         layer = np.zeros((*image.shape, 4))
         for roi in rois:
             y, x = roi_pixels(masks, roi)
@@ -759,7 +788,7 @@ def plot_roi_overlays(folder, title, image, masks, roi_types):
         ax.set_title(f"{name} (n = {len(rois)})")
         ax.set_axis_off()
     fig.suptitle(f"{title}: ROIs")
-    save(fig, folder, "roiOverlays")
+    save(fig, folder, "roiOverlays" + suffix)
 
 
 def draw_outline(ax, y, x, color, linewidth=1):
@@ -779,7 +808,7 @@ def label_fovs(ax, fov_labels):
 
 
 def plot_rf_roi_overlay(folder, title, image, masks, roi_index, gauss, significant, good, edges, azimuth_limits,
-                        good_only=False, fov_labels=(), figsize=(14, 8)):
+                        good_only=False, fov_labels=(), figsize=(14, 8), suffix=""):
     """8. Neurons coloured by Gaussian RF centre (2D colour map): good RFs filled, other significant RFs outlined.
 
     good_only: only the good RFs (saved as rfRoiOverlayGood). Only RFs centred within azimuth_limits (the shown
@@ -808,7 +837,7 @@ def plot_rf_roi_overlay(folder, title, image, masks, roi_index, gauss, significa
         ax_legend.set_title(f"RF centre colour\nonly RFs centred within\nazimuth {azimuth_limits[0]:g} to "
                             f"{azimuth_limits[1]:g} deg")
     fig.suptitle(f"{title}: neurons coloured by RF centre" + (", good RFs only" if good_only else ""))
-    save(fig, folder, "rfRoiOverlayGood" if good_only else "rfRoiOverlay")
+    save(fig, folder, ("rfRoiOverlayGood" if good_only else "rfRoiOverlay") + suffix)
 
 
 def rfs_shown(gauss, significant, good, azimuth_limits, good_only):
@@ -840,7 +869,7 @@ def draw_rf_rois(ax, image, masks, roi_index, neurons, good, colors, good_only, 
 
 
 def plot_rf_position_overlay(folder, title, image, masks, roi_index, gauss, significant, good, edges, azimuth_limits,
-                             coordinate, good_only=False, fov_labels=()):
+                             coordinate, good_only=False, fov_labels=(), suffix=""):
     """9. Neurons coloured by the azimuth or the elevation (coordinate) of their Gaussian RF centre: good RFs filled,
     other significant RFs outlined.
 
@@ -866,7 +895,7 @@ def plot_rf_position_overlay(folder, title, image, masks, roi_index, gauss, sign
             if tuple(azimuth_limits) != tuple(edges[:2]) else "")
     fig.suptitle(f"{title}\nneurons coloured by RF {coordinate}" + (", good RFs only" if good_only else "") + note,
                  fontsize=10)
-    save(fig, folder, f"rf{coordinate.capitalize()}Overlay" + ("Good" if good_only else ""))
+    save(fig, folder, f"rf{coordinate.capitalize()}Overlay" + ("Good" if good_only else "") + suffix)
 
 
 # %% Session plots (all FOVs pooled), used by plot_session
@@ -911,7 +940,7 @@ def plot_ev_lines(folder, title, ev, is_significant, p_threshold):
     save(fig, folder, "evLines")
 
 
-def plot_neuron_overlays(folder, title, image, masks, neurons, fov_labels, figsize):
+def plot_neuron_overlays(folder, title, image, masks, neurons, fov_labels, figsize, suffix=""):
     """Session 2. Curated neurons on the mean images of all FOVs: filled (top) and outlined (bottom)."""
     fig = Figure(figsize=(figsize[0], 2 * figsize[1]), layout="constrained")
     ax_filled, ax_outlined = fig.subplots(2, 1)
@@ -927,4 +956,4 @@ def plot_neuron_overlays(folder, title, image, masks, neurons, fov_labels, figsi
         ax.set_axis_off()
     ax_filled.imshow(layer)
     fig.suptitle(f"{title}: neurons")
-    save(fig, folder, "neuronOverlays")
+    save(fig, folder, "neuronOverlays" + suffix)
